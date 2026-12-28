@@ -271,13 +271,13 @@ section records them. It is not a signature, and they take effect only if this a
 ```
 Status: DRAFT — NOT SIGNED.
 
-Amended by (operator):
-Amended at:
-Disposition (select one):
-  [ ] Accepted as written.
+Amended by (operator): Kevin Brown
+Amended at: 2026-12-27
+Disposition (select one): 
+  [x] Accepted as written.
   [ ] Accepted with modification — operator states the modification.
   [ ] Rejected — operator states the reasoning.
-Statement:
+Statement:I have reviewed the evaluation record (§3), its effect on GO-2, including terminal denial and the limits on a rerun (§4), the qualifications to signed §D.5 and Amendment 1 (§5), and the record of my rulings, including the §16 classification (§7, §8). I accept this amendment as standing governance. This acceptance does not authorize code, a Dry Run or any transmission, sign any GO-2, or make C4 Amendment 2 operative. Those remain separate acts.
 ```
 
 Proposed statement, for the operator to use, change or replace:
