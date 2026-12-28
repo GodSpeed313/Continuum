@@ -1,7 +1,7 @@
 # Checklist §D.5 — Amendment 2: Governance-Evaluation Record and Terminal Denial
 
-**Status: DRAFT — NOT SIGNED. Not operative.** GO-2 is unsigned and live transmission is
-unauthorized. This draft changes neither.
+**Status: SIGNED / LOCKED — accepted as written by Kevin Brown, 2026-12-27 21:42 EST.**
+GO-2 is unsigned and live transmission is unauthorized. This amendment changes neither.
 **Drafted:** 2026-12-27, against `main` at `2fd9bc3`. Revised the same day after independent review and
 operator rulings (§8).
 **Subject document:** `docs/m7_operator_go_checklist.md` §D.5 ("checklist" below), SIGNED / LOCKED
@@ -269,7 +269,7 @@ section records them. It is not a signature, and they take effect only if this a
 ## Operator disposition
 
 ```
-Status: DRAFT — NOT SIGNED.
+Status: SIGNED / LOCKED — accepted as written by Kevin Brown, 2026-12-27 21:42 EST.
 
 Amended by (operator): Kevin Brown
 Amended at: 2026-12-27 21:42
