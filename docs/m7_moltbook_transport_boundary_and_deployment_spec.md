@@ -841,6 +841,103 @@ Disposition (select one):
   [ ] Rejected — operator states the reasoning.
 Statement: I accept §16 Amendment 1 — Eligibility Freshness Requirement as written. I accept the eligibility-freshness invariant, the addition of the ninth transport responsibility to §5, and the execution-boundary requirements stated in this amendment. This acceptance does not authorize implementation, test, runbook, checklist, GO-2, or transmission activity; those remain subject to their separate governance and authorization requirements.
 
+---
+
+# §16 Amendment 2 — Approval Provenance and Start-of-Post Persistence (first governed post)
+
+**This is a formal §16 amendment.** It is required by the operator's ruling of 2026-12-30 18:18 EST that
+two provisions of C4 Runbook Amendment 2 fall within §16: the approval check (C4-6b and C4-8b) and the
+rule on recording the start of the governed post (C4-11).
+
+**Categories amended, per §16's list:** *approval validation* (2.1); *transport responsibilities* and
+*execution boundaries* (2.2). No other category is touched.
+
+**Scope:** the first governed post only, meaning every transmission attempt made while first-post
+governance applies. Extending either rule to later writes needs its own amendment. Issue #64 stays open.
+A corrective action under §C5, after a post is confirmed `PUBLISHED`, is not a first-post transmission
+attempt. It is separately authorized under C5, and this amendment neither authorizes nor exempts it.
+
+## 2.1 Approval provenance is verified before the attempt record is written
+
+> Before the transmission-attempt record is written, the execution procedure must verify that the
+> envelope's `approval_trace_id` identifies a preserved approval record, and that the record has both:
+>
+> - **Integrity:** its fingerprint, payload, payload hash, action ID and trace ID match the envelope.
+> - **Validity:** it records the current gate entry's own completed live evaluation of that exact
+>   payload, with no violation, and the evaluation history holds no denial or unresolved uncertainty.
+>
+> An approval from a Dry Run, an earlier gate entry or an authorized rerun does not qualify.
+>
+> If either cannot be established, no attempt record is written and `send()` must not be called.
+
+This check belongs to the governance side. The transport does not perform it and is given no policy
+evaluation or rule arbitration (§2, §5). It adds to §4 and replaces nothing there. The transport's three
+grounds for rejecting an envelope (expiry, governance drift and payload drift) are unchanged.
+
+## 2.2 Saving the start of the governed post is a condition of its network call
+
+> Before the network call that transmits the governed post, a durable local record that the post has
+> started must be saved and confirmed. If it cannot be saved or confirmed, that network call must not be
+> made.
+
+This condition applies to the governed post only. It does not apply to eligibility reads or CAPTCHA
+verification requests.
+
+- **The transmission-attempt boundary does not move.** It remains the invocation of
+  `self._request_fn(...)` on `send()`'s write path, as checklist §D.5 defines it. The save happens after
+  that point.
+- **GO-2's state follows what the evidence establishes.** Where evidence affirmatively establishes that
+  the boundary was crossed, GO-2 is CONSUMED, even if the save failed and nothing was sent. Where crossing
+  is unresolved, GO-2 is FROZEN.
+- **Missing evidence proves nothing.** A missing start record never establishes that the boundary was not
+  crossed, that GO-2 was not consumed, or that recovery is permitted. The signed recovery protocol in
+  checklist §D.5 is unchanged.
+- **A failed save is not a governance violation.** It is never recorded through the Arbiter's
+  violation-trace path (§7), and the post is never retried because of it.
+- **Evidence of a failed save is preserved accurately wherever possible.** What is recorded must describe
+  a failed save, not a lost network response. This does not imply that such evidence will always survive.
+- **Its limits are stated.** The start record is local. It is not tamper-proof and does not guarantee
+  survival of power loss.
+
+**Eligibility freshness is preserved.** §16 Amendment 1's invariant applies in full. The save falls
+between the eligibility read and the network write, so it takes some time. This amendment does not certify
+that the required freshness relationship still holds. Step 4 must verify that it does, by implementation
+and test evidence, as Amendment 1 §1.2 requires.
+
+## 2.3 What this amendment does not do
+
+- It does not change §4's envelope fields or rejection grounds, §8's retry rules, §9's reconciliation
+  authority, §10's kill-switch triggers, §11's Dry Run isolation or §12's scope.
+- It does not alter §16 Amendment 1. The eligibility read keeps its placement, and nothing is added
+  between that read and the call to `send()`.
+- It does not choose or approve an implementation. Any code that carries out 2.1 or 2.2 needs its own
+  operator ruling, tests and authorization.
+- It does not authorize code, a test change, a Dry Run, a GO-2 signature or transmission, and it does not
+  make C4 Runbook Amendment 2 operative.
+
+## 2.4 Grounding
+
+- 2.1: Determination C items 2–4 and 6 (`docs/m7_first_post_determinations_A-F_2026-12-24.md`); D.5
+  Amendment 2 §4.1 and §4.3; this spec §2, §3 and §4.
+- 2.2: Determination E item 5, same document; checklist §D.5, boundary definition,
+  AVAILABLE / FROZEN / CONSUMED model and recovery protocol; D.5 Amendment 1 §2 (the eligibility read is
+  not the boundary); this spec §5 (structured audit logging), §7 and §16 Amendment 1 §§1.1–1.2.
+- Classification: operator ruling, 2026-12-30 18:18 EST, following independent review findings B1 and B2.
+
+---
+
+```
+Status: DRAFT — NOT SIGNED
+
+Reviewed by (operator):
+Reviewed at:
+Disposition (select one):
+  [ ] Accepted as written.
+  [ ] Accepted with modification — operator states the modification.
+  [ ] Rejected — operator states the reasoning.
+Statement:
+```
+
 
 ---
 
