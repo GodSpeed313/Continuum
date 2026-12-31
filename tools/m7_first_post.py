@@ -96,6 +96,8 @@ from pi_script.validator import PiValidator  # noqa: E402
 # given on the command line.
 ELIGIBILITY_AGE_LIMIT_MS: int | None = None
 
+ON_WINDOWS = os.name == "nt"
+
 HANDLE = "continuumagent"
 DECLARED_NAME = "Continuum"
 DECLARED_ROLES = ("governed agent",)
@@ -478,13 +480,19 @@ class Git:
         return blob_id, self.run("cat-file", "blob", blob_id)
 
     def go2_history(self, commit: str) -> list[tuple[str, str]]:
-        """Every (commit, path) at which any GO-2 file ever changed on main."""
+        """Every distinct (path, blob) any GO-2 file has ever had on main, the current ones included."""
         if self.text("rev-parse", "--is-shallow-repository") != "false":
             raise Stop("This copy of the repository does not hold the full history, so earlier GO-2 "
                        "signatures cannot be ruled out.")
         commits = self.text("log", "--full-history", "-m", "--format=%H", commit, "--",
                             "docs/m7_go2_decision_*").split()
-        return [(c, p) for c in dict.fromkeys([commit, *commits]) for p in self.go2_files(c)]
+        found: dict[tuple[str, str], None] = {}
+        for at in dict.fromkeys([commit, *commits]):
+            for line in self.text("ls-tree", "-r", at, "docs/").splitlines():
+                meta, _, name = line.partition("\t")
+                if GO2_GLOB_RE.fullmatch(name):
+                    found[(name, meta.split()[2])] = None
+        return list(found)
 
 
 class Console:
@@ -511,7 +519,7 @@ class KillListener:
         self._typed = ""
 
     def poll(self, seconds: float) -> bool:
-        if os.name == "nt":  # pragma: no cover - Windows only
+        if ON_WINDOWS:
             import msvcrt
             end = time.perf_counter() + seconds
             while time.perf_counter() < end:
@@ -801,6 +809,16 @@ def signature_state(text: str) -> str:
     return "unsigned"
 
 
+_BOUND = ("authorized_action_id", "authorized_payload_hash", "authorized_execution_commit",
+          "authorized_config_version", "authorization_expires_at")
+
+
+def bound_values(text: str) -> tuple:
+    """What a GO-2 file authorizes, read loosely so that a version with any layout can be compared."""
+    return tuple(tuple(v.strip() for v in re.findall(rf"(?m)^[ \t]*{name}:[ \t]*(.*)$", text))
+                 for name in _BOUND)
+
+
 def parse_go2(data: bytes, source: dict) -> Go2:
     try:
         text = data.decode("utf-8-sig")
@@ -873,15 +891,32 @@ def read_go2(d: Deps, path: str) -> Go2:
     blob_id, data = d.git.blob(commit, path)
     go2 = parse_go2(data, {"commit_sha": commit, "path": path, "blob_id": blob_id,
                            "sha256": hashlib.sha256(data).hexdigest()})
-    others = set(files) - {path}
-    if others != set(go2.earlier):
-        raise Stop("GO-2's list of earlier records does not match the GO-2 files on origin/main: "
-                   + ", ".join(sorted(others ^ set(go2.earlier))))
-    for name, resolution in go2.earlier.items():
-        state = signature_state(d.git.blob(commit, name)[1].decode("utf-8", "replace"))
-        if resolution == "never signed" and state != "unsigned":
-            raise Stop(f"{name} is listed as never signed, but the file reads as {state}.")
+    _check_earlier(d, go2, commit, set(files) - {path}, data.decode("utf-8-sig"))
     return go2
+
+
+def _check_earlier(d: Deps, go2: Go2, commit: str, others: set[str], text: str) -> None:
+    """Env. Amd 1 §7. A GO-2 that was ever signed on main must be accounted for, even if its file was
+    later deleted, unsigned or replaced. Whether a listed resolution is right is the operator's call."""
+    states: dict[str, set[str]] = {}
+    for name, blob_id in d.git.go2_history(commit):
+        version = d.git.run("cat-file", "blob", blob_id).decode("utf-8", "replace")
+        state = signature_state(version)
+        if name != go2.source["path"]:
+            states.setdefault(name, set()).add(state)
+        elif blob_id != go2.source["blob_id"] and state != "unsigned" \
+                and bound_values(version) != bound_values(text):
+            raise Stop(f"{name} held a different signed authorization earlier. A new authorization needs its "
+                       "own file, so that the earlier one stays visible.")
+    needed = others | {name for name, seen in states.items() if seen != {"unsigned"}}
+    if needed != set(go2.earlier):
+        raise Stop("GO-2's list of earlier records does not match the GO-2 files on origin/main, including any "
+                   "signed earlier and since removed: " + ", ".join(sorted(needed ^ set(go2.earlier))))
+    for name, resolution in go2.earlier.items():
+        ever = states.get(name, {"unclear"})
+        if resolution == "never signed" and ever != {"unsigned"}:
+            raise Stop(f"{name} is listed as never signed, but a version of it on origin/main reads as "
+                       + " and ".join(sorted(ever - {"unsigned"})) + ".")
 
 
 class Deadline:
@@ -891,8 +926,11 @@ class Deadline:
         self._clock, self._wall = clock, expires_at
         self._mono = clock.mono() + (expires_at - clock.now()).total_seconds()
 
-    def passed(self) -> bool:
-        return self._clock.now() >= self._wall or self._clock.mono() >= self._mono
+    def passed(self, wall: datetime | None = None, mono: float | None = None) -> bool:
+        """With readings given, this is arithmetic only and does not look at a clock."""
+        wall = self._clock.now() if wall is None else wall
+        mono = self._clock.mono() if mono is None else mono
+        return wall >= self._wall or mono >= self._mono
 
 
 # ─────────────────────────── Kill switch (spec §7) ───────────────────────────
@@ -1335,30 +1373,99 @@ def check_approval(d: Deps, envelope: ActionEnvelope, *, entry_id: str, number: 
 
 # ─────────────────────────── Attempt record (§D.5) ───────────────────────────
 
+# checklist §D.5 requires both statements. They are fixed here so that a disposition cannot say the
+# opposite and still count as complete.
+RECOVERY_STATEMENTS = {
+    "request_fn_not_invoked_statement":
+        "The evidence establishes that self._request_fn(...) was not invoked.",
+    "recovery_limits_statement":
+        "Recovery restores only eligibility to re-enter the gate at step 1 and revives no earlier result.",
+}
 _RECOVERY_FIELDS = (
-    "go2_reference", "previous_state", "resulting_state", "freeze_reason", "recovery_evidence_reference",
-    "recovery_evidence_summary", "request_fn_not_invoked_statement", "recovery_limits_statement",
-    "recovered_by_operator", "recovered_at",
+    "action_id", "go2_reference", "previous_state", "resulting_state", "freeze_reason",
+    "recovery_evidence_reference", "recovery_evidence_summary", "recovered_by_operator", "recovered_at",
+    *RECOVERY_STATEMENTS,
 )
+_GO2_FILE_KEYS = ("path", "blob_id", "sha256")
+# Evidence events that exist only if the request function was entered for the post.
+_CROSSED_EVENTS = ("START_SAVE_FAILED", "ADMISSION_REFUSED", "POST_ERROR", "POST_RESPONSE", "ANSWER_WITHHELD",
+                   "ANSWER_REPEAT_REFUSED", "ANSWER_ERROR", "ANSWER_RESPONSE")
 
 
-def attempt_state(data: dict | None) -> tuple[str, str]:
-    """('available' | 'frozen' | 'consumed' | 'unclear', reason). Nothing is inferred."""
+def _time(value: Any) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else None
+
+
+def _crossed(event: dict) -> bool:
+    facts = event.get("facts")
+    return bool(event.get("transmission_attempt_at")
+                or (isinstance(facts, dict) and facts.get("attempt_boundary_crossed")))
+
+
+def _recovery_problem(event: dict, record: dict, frozen: dict, now: datetime | None) -> str | None:
+    """Why a recovery disposition cannot be accepted. Filled-in fields are not enough."""
+    if not all(event.get(f) for f in _RECOVERY_FIELDS):
+        return "it is incomplete"
+    ours, theirs = record.get("go2_reference"), event["go2_reference"]
+    if (not isinstance(ours, dict) or not isinstance(theirs, dict) or event["action_id"] != record.get("action_id")
+            or any(not ours.get(k) or ours.get(k) != theirs.get(k) for k in _GO2_FILE_KEYS)):
+        return "it names a different GO-2 or action"
+    if event["previous_state"] != "FROZEN" or event["resulting_state"] != "AVAILABLE":
+        return "it does not record FROZEN to AVAILABLE"
+    if any(event[name] != text for name, text in RECOVERY_STATEMENTS.items()):
+        return "it does not make the two statements §D.5 requires"
+    if _crossed(event) or event.get("request_fn_invoked"):
+        return "it contradicts itself about whether the attempt boundary was crossed"
+    if frozen.get("freeze_reason") and event["freeze_reason"] != frozen["freeze_reason"]:
+        return "its reason for the freeze is not the recorded one"
+    if any(isinstance(event[f], str) and _PLACEHOLDER_RE.match(event[f].strip()) for f in _RECOVERY_FIELDS):
+        return "a field holds a placeholder"
+    when, since = _time(event["recovered_at"]), _time(frozen.get("event_timestamp"))
+    if when is None or since is None or when < since or (now is not None and when > now):
+        return "its time does not fit the record"
+    return None
+
+
+def attempt_state(data: dict | None, evidence: list[dict] | tuple = (), now: datetime | None = None) -> tuple[str, str]:
+    """('available' | 'frozen' | 'consumed' | 'unclear', reason). Nothing is inferred. An established
+    crossing, in the attempt record or in the evidence file, cannot be undone by a later event."""
+    events = data["events"] if data is not None else []
+    if any(e.get("event_type") in ("CONSUMED", "OUTCOME") or _crossed(e) for e in events):
+        return "consumed", "the attempt boundary was crossed"
+    if any(e.get("type") in _CROSSED_EVENTS or _crossed(e) for e in evidence):
+        return "consumed", "the evidence file shows that the attempt boundary was crossed"
     if data is None:
         return "available", "no attempt record"
-    kinds = [e.get("event_type") for e in data["events"]]
-    if any(k in ("CONSUMED", "OUTCOME") for k in kinds):
-        return "consumed", "the attempt boundary was crossed"
-    if not kinds or any(k not in ("ATTEMPT_IN_PROGRESS", "FROZEN", "RECOVERED_TO_AVAILABLE") for k in kinds):
-        return "unclear", "the attempt record cannot be interpreted"
-    last = data["events"][-1]
-    if kinds[-1] == "RECOVERED_TO_AVAILABLE":
-        if (all(last.get(f) for f in _RECOVERY_FIELDS) and last["previous_state"] == "FROZEN"
-                and last["resulting_state"] == "AVAILABLE" and len(kinds) > 1
-                and kinds[-2] in ("ATTEMPT_IN_PROGRESS", "FROZEN")):
-            return "available", "a complete recovery disposition is recorded"
-        return "unclear", "the recovery disposition is incomplete"
+    if not events:
+        return "unclear", "the attempt record is empty"
+    state, frozen = "available", {}
+    for event in events:
+        kind = event.get("event_type")
+        if kind == "ATTEMPT_IN_PROGRESS" and state == "available":
+            state, frozen = "frozen", event
+        elif kind == "FROZEN" and state == "frozen":
+            frozen = event
+        elif kind == "RECOVERED_TO_AVAILABLE" and state == "frozen":
+            problem = _recovery_problem(event, data, frozen, now)
+            if problem:
+                return "unclear", f"a recovery disposition cannot be accepted: {problem}"
+            state = "available"
+        else:
+            return "unclear", "the attempt record cannot be interpreted"
+    if state == "available":
+        return "available", "a valid recovery disposition is recorded"
     return "frozen", "it is not established whether the attempt boundary was crossed"
+
+
+def load_attempt(d: Deps, action_id: str) -> tuple[dict | None, tuple[str, str]]:
+    """The attempt record, and its state judged together with the evidence file."""
+    data = EventRecord.read(d.paths.attempt(action_id))
+    evidence = EventRecord.read(d.paths.evidence(action_id))
+    return data, attempt_state(data, evidence["events"] if evidence else (), d.clock.now())
 
 
 # ───────────────────── Response assessment (spec §§6.2, 6.6) ─────────────────
@@ -1400,6 +1507,29 @@ def assess_post(response: HTTPResponse, title: str) -> dict:
     form_name = next((f for f in ("A", "B") if not problems[f]), None)
     return {"form": form_name, "mismatches": {} if form_name else problems,
             "code": code if form_name == "B" else None, "post_id": post.get("id") if form_name else None}
+
+
+def _post_essentials(body: Any) -> dict:
+    """The parts of a post response that publication or an answer depends on."""
+    body = body if isinstance(body, dict) else {}
+    post = body.get("post") if isinstance(body.get("post"), dict) else {}
+    block = post.get("verification") if isinstance(post.get("verification"), dict) else {}
+    return {"success": body.get("success"), "post.id": post.get("id"), "post.title": post.get("title"),
+            "post.verification_status": post.get("verification_status"),
+            "a verification block": ("verification" in post, "verification" in body),
+            **{k: block.get(k) for k in ("verification_code", "challenge_text", "expires_at")}}
+
+
+def _verify_essentials(body: Any) -> dict:
+    body = body if isinstance(body, dict) else {}
+    return {k: body.get(k) for k in ("success", "content_type", "content_id")}
+
+
+def redaction_problems(received: Any, saved: Any, essentials: Callable[[Any], dict]) -> list[str]:
+    """Essential fields that cleaning changed. Such a field can no longer establish anything."""
+    before, after = essentials(received), essentials(saved)
+    return [f"{name} was changed by credential redaction, so the saved response cannot establish it"
+            for name in before if before[name] != after[name]]
 
 
 def assess_verify(response: HTTPResponse, post_id: str) -> list[str]:
@@ -1469,10 +1599,14 @@ class RequestFunction:
         self.refusal: str | None = None
         self.problems: list[str] = []             # things that could not be saved
         self.verifier: CaptchaVerifier | None = None
+        self.identity: dict | None = None         # which attempt this evidence belongs to
+        self.worker_finished = False              # nothing more can happen in this attempt
 
     def arm(self, gate: AdmissionGate, attempt: EventRecord, envelope: ActionEnvelope,
-            go2_deadline: Deadline, age_limit_ms: int) -> None:
+            go2_deadline: Deadline, age_limit_ms: int, session_id: str) -> None:
         self.gate, self.attempt, self.envelope = gate, attempt, envelope
+        self.identity = {"action_id": envelope.action_id, "session_id": session_id,
+                         "approval_trace_id": envelope.approval_trace_id}
         self.go2_deadline, self.age_limit_ms = go2_deadline, age_limit_ms
         self.envelope_deadline = Deadline(self.d.clock, envelope.approval_expiry)
 
@@ -1495,7 +1629,13 @@ class RequestFunction:
 
     # ── helpers ──
     def _save(self, kind: str, **more: Any) -> None:
-        self.evidence.append({"type": kind, "at": self.d.stamp(), **more})
+        self.evidence.append({"type": kind, "at": self.d.stamp(), "attempt": self.identity, **more})
+
+    def _saved(self) -> HTTPResponse:
+        """The response as it was preserved, read back from the evidence file. The response just
+        saved is the last event: only this thread writes evidence during a send."""
+        kept = self.evidence.events()[-1]["response"]
+        return HTTPResponse(kept["status_code"], kept["body"], kept["headers"])
 
     def _try_save(self, kind: str, **more: Any) -> bool:
         try:
@@ -1533,20 +1673,28 @@ class RequestFunction:
         self.date_header = {"platform_date": response.headers.get("date"), "computer_clock": self.d.stamp()}
         self._save("ELIGIBILITY_RESPONSE", response=response_record(response), clock_comparison=self.date_header)
         self.mark("T2")
-        problem = eligibility_problem(response)
+        try:
+            problem = eligibility_problem(response) or eligibility_problem(self._saved())
+        except RecordUnreadable:
+            problem = "the saved response could not be read back"
         if problem:
             raise EligibilityInvalid(f"not a valid eligibility observation: {problem}")
         return response
 
     # ── C4-11 ──
     def _admission_problems(self) -> list[str]:
-        self.mark("T6")
+        """Called with the gate held. T6 is the last clock reading, and every time limit, the age
+        included, is judged against it. Only arithmetic follows."""
         assert self.gate is not None
-        age_ms = (self.marks["T6"] - self.marks["T0"]) * 1000 if "T0" in self.marks else float("inf")
+        engaged = self.gate.switch.engaged
+        wall = self.d.clock.now()
+        self.mark("T6")
+        t6 = self.marks["T6"]
+        age_ms = (t6 - self.marks["T0"]) * 1000 if "T0" in self.marks else float("inf")
         checks = (
-            (self.gate.switch.engaged, "the kill switch is engaged"),
-            (self.go2_deadline.passed(), "GO-2 has expired"),
-            (self.envelope_deadline.passed(), "the envelope has expired"),
+            (engaged, "the kill switch is engaged"),
+            (self.go2_deadline.passed(wall, t6), "GO-2 has expired"),
+            (self.envelope_deadline.passed(wall, t6), "the envelope has expired"),
             (not 0 <= age_ms <= self.age_limit_ms, "the eligibility observation is older than the accepted limit"),
         )
         return [text for bad, text in checks if bad]
@@ -1558,12 +1706,12 @@ class RequestFunction:
         try:
             self.attempt.append({
                 "event_type": "CONSUMED", "event_timestamp": self.entered_at,
-                "transmission_attempt_at": self.entered_at,
+                "transmission_attempt_at": self.entered_at, "attempt": self.identity,
                 "meaning": "the attempt boundary was crossed; this is not evidence of transmission",
             })
         except SaveFailed as exc:
             self.refusal = "the start of the post could not be saved"
-            self._try_save("START_SAVE_FAILED", network_function_invoked=False, reason=str(exc))
+            self._try_save("START_SAVE_FAILED", post_admitted=False, network_function_invoked=False, reason=str(exc))
             raise
         self.start_saved = True
         self.mark("T5")
@@ -1571,7 +1719,7 @@ class RequestFunction:
         reasons = self.gate.admit("post", self._admission_problems)
         if reasons:
             self.refusal = "; ".join(reasons)
-            self._try_save("ADMISSION_REFUSED", network_function_invoked=False, reasons=reasons,
+            self._try_save("ADMISSION_REFUSED", post_admitted=False, network_function_invoked=False, reasons=reasons,
                            timings=self.timings())
             raise AdmissionRefused(self.refusal)
 
@@ -1585,34 +1733,50 @@ class RequestFunction:
         self.post_response_saved = self._try_save(
             "POST_RESPONSE", network_function_invoked=True, response=response_record(response),
             timings=self.timings())
-        self.post = assess_post(response, self.envelope.payload["title"])
+        self.post = self._assess_saved_post(response)
         if 300 <= response.status_code < 400:
             raise RedirectRefused("the post was answered with a redirect, which was not followed")
         return response
+
+    def _assess_saved_post(self, response: HTTPResponse) -> dict:
+        problems = ["the post response was not saved"]
+        try:
+            saved = self._saved() if self.post_response_saved else None
+        except RecordUnreadable:
+            saved, self.post_response_saved = None, False
+        if saved is not None:
+            problems = redaction_problems(response.body, saved.body, _post_essentials)
+            if not problems:
+                return assess_post(saved, self.envelope.payload["title"])
+        return {"form": None, "mismatches": {"A": problems, "B": problems}, "code": None, "post_id": None}
 
     # ── the CAPTCHA answer ──
     def _answer(self, *request: Any) -> HTTPResponse:
         assert self.gate is not None
         body = request[2] or {}
+        if self.gate.answer_admitted:
+            # Not a withheld answer: one was already admitted. This proves nothing for Part B.
+            self._try_save("ANSWER_REPEAT_REFUSED", answer_admitted_earlier=True,
+                           this_call_network_function_invoked=False)
+            raise VerificationWithheld("an answer was already admitted")
         if not self.post_response_saved:
             reason = "the post response was not saved"
         elif not self.post or self.post["form"] != "B":
-            reason = "the post response does not match a created post awaiting verification"
+            reason = "the saved post response does not match a created post awaiting verification"
         elif body.get("verification_code") != self.post["code"]:
             reason = "the code is not the one in the saved post response"
-        elif self.gate.answer_admitted:
-            reason = "an answer was already admitted"
         else:
             reason = ""
+        switch = self.gate.switch
+        if not reason:
+            refused = self.gate.admit("answer", lambda: ["the kill switch is engaged"] if switch.engaged else [])
+            reason = "; ".join(refused)
         if reason:
             self.refusal = reason
-            self._try_save("ANSWER_WITHHELD", network_function_invoked=False, reason=reason)
+            self._try_save("ANSWER_WITHHELD", answer_admitted=False, network_function_invoked=False, reason=reason)
+            if switch.engaged:
+                raise KillSwitchEngaged("the verification answer was withheld")
             raise VerificationWithheld(reason)
-        switch = self.gate.switch
-        if self.gate.admit("answer", lambda: ["the kill switch is engaged"] if switch.engaged else []):
-            self.refusal = "the kill switch is engaged"
-            self._try_save("ANSWER_WITHHELD", network_function_invoked=False, reason=self.refusal)
-            raise KillSwitchEngaged("the verification answer was withheld")
 
         self.answer_invoked = True
         try:
@@ -1624,7 +1788,15 @@ class RequestFunction:
         self.answer_response_saved = self._try_save(
             "ANSWER_RESPONSE", network_function_invoked=True, submitted=dict(body),
             response=response_record(response))
-        self.answer_problems = assess_verify(response, self.post["post_id"])
+        try:
+            saved = self._saved() if self.answer_response_saved else None
+        except RecordUnreadable:
+            saved, self.answer_response_saved = None, False
+        if saved is None:
+            self.answer_problems = ["the verify response was not saved"]
+        else:
+            self.answer_problems = (redaction_problems(response.body, saved.body, _verify_essentials)
+                                    or assess_verify(saved, self.post["post_id"]))
         return response
 
     # ── read-only commands ──
@@ -1667,20 +1839,41 @@ def send_with_operator(d: Deps, transport: MoltbookHTTPTransport, envelope: Acti
 
     listener = d.listener or KillListener()
     thread = threading.Thread(target=worker, name="m7-first-post-send", daemon=False)
-    killed = False
-    thread.start()
-    while thread.is_alive():
+    kill_wanted = killed = keyboard_lost = begun = False
+
+    def say(text: str) -> None:
         try:
-            if killed:
+            d.say(text)
+        except Exception:  # noqa: BLE001 - a broken screen must not end the wait
+            pass
+
+    # This function does not return while the worker is alive, whatever goes wrong in here. Losing the
+    # keyboard is not a kill: that would be a new automated trigger, which spec §10 does not allow.
+    while True:
+        try:
+            if not begun:
+                begun = True
+                thread.start()
+            if kill_wanted and not killed:
+                message = gate.kill(operator)
+                killed = True
+                say(message)
+            if not thread.is_alive():
+                break
+            if killed or keyboard_lost:
                 thread.join(0.05)
             elif listener.poll(0.05):
-                killed = True
-                d.say(gate.kill(operator))
+                kill_wanted = True
         except KeyboardInterrupt:
-            if not killed:
-                killed = True
-                d.say(gate.kill(operator))
-    thread.join()
+            kill_wanted = True
+        except BaseException as exc:  # noqa: BLE001
+            if thread.ident is None:              # it never started, so nothing can happen in it
+                done.setdefault("error", exc)
+                break
+            if not keyboard_lost:
+                keyboard_lost = True
+                say(f"WARNING: the keyboard cannot be read ({type(exc).__name__}). Press Ctrl+C to KILL. "
+                    "Waiting for the send to finish.")
     return done.get("result"), done.get("error")
 
 
@@ -1689,21 +1882,62 @@ def publication_check(result: TransportResult, rf: RequestFunction) -> tuple[str
     if result.publication_status is not PublicationStatus.PUBLISHED:
         return "not applicable", []
     problems: list[str] = []
-    if not rf.post_response_saved:
-        problems.append("the post response was not saved")
     wanted = "A" if result.verification_status is VerificationStatus.NOT_REQUIRED else "B"
     if not rf.post or rf.post["form"] != wanted:
         listed = (rf.post or {}).get("mismatches", {}).get(wanted) or ["the post response has the other form"]
         problems += listed
     if wanted == "B":
-        if not rf.answer_response_saved:
-            problems.append("the verify response was not saved")
         problems += rf.answer_problems if rf.answer_problems is not None else ["there is no verify response"]
     return ("uncertain", problems) if problems else ("consistent", [])
 
 
-def route(result: TransportResult | None, rf: RequestFunction, consistency: str) -> str:
-    """C4-13. States the route; decides nothing."""
+def part_a_gaps(events: list[dict], attempt: list[dict], identity: dict | None) -> list[str]:
+    """What is missing from the SAVED records before Envelope Amendment 2, Part A could be considered."""
+    return _gaps(events, attempt, identity, ("post_admitted", "post_network_function_invoked"),
+                 ("START_SAVE_FAILED", "ADMISSION_REFUSED"),
+                 ("POST_ERROR", "POST_RESPONSE", "ANSWER_WITHHELD", "ANSWER_REPEAT_REFUSED", "ANSWER_ERROR",
+                  "ANSWER_RESPONSE"))
+
+
+def part_b_gaps(events: list[dict], attempt: list[dict], identity: dict | None) -> list[str]:
+    """The same for Part B: a created post, and no verification answer ever admitted."""
+    gaps = _gaps(events, attempt, identity, ("answer_admitted", "answer_network_function_invoked"),
+                 ("POST_RESPONSE",), ("ANSWER_REPEAT_REFUSED", "ANSWER_ERROR", "ANSWER_RESPONSE"))
+    results = [e for e in events if e.get("type") == "SESSION_RESULT" and e.get("attempt") == identity]
+    if not results or (results[-1].get("assessment") or {}).get("form") != "B":
+        gaps.append("the saved response does not show a created post awaiting verification")
+    if any(e.get("event_type") == "OUTCOME" for e in attempt):
+        gaps.append("the transport returned a result")
+    return gaps
+
+
+def _gaps(events: list[dict], attempt: list[dict], identity: dict | None, must_be_false: tuple[str, ...],
+          must_exist: tuple[str, ...], must_not_exist: tuple[str, ...]) -> list[str]:
+    gaps = []
+    results = [e for e in events if e.get("type") == "SESSION_RESULT" and e.get("attempt") == identity]
+    if not identity or len(results) != 1:
+        return ["there is not exactly one saved session result for this attempt"]
+    facts = results[0].get("facts") or {}
+    if facts.get("worker_finished") is not True:
+        gaps.append("the record was not made after all work had ended")
+    if facts.get("attempt_boundary_crossed") is not True:
+        gaps.append("the attempt boundary is not recorded as crossed")
+    gaps += [f"{name} is not recorded as false" for name in must_be_false if facts.get(name) is not False]
+    if results[0].get("unsaved") != []:
+        gaps.append("some evidence could not be saved")
+    if not any(e.get("type") in must_exist and e.get("attempt") == identity for e in events):
+        gaps.append("the event that explains it was not saved")
+    # Across the whole file, not only this attempt.
+    gaps += [f"a {e['type']} event exists" for e in events if e.get("type") in must_not_exist]
+    consumed = [e for e in attempt if e.get("event_type") == "CONSUMED"]
+    if not consumed or any(e.get("attempt") != identity for e in consumed):
+        gaps.append("the attempt record does not show one crossing, by this attempt")
+    return gaps
+
+
+def route(result: TransportResult | None, rf: RequestFunction, consistency: str,
+          events: list[dict] | tuple = (), attempt: list[dict] | tuple = ()) -> str:
+    """C4-13. States the route; decides nothing. Discharge paths are named only on saved evidence."""
     if not rf.entered_at:
         return ("FROZEN. Execution ended before the post was attempted. GO-2 cannot be used unless you "
                 "complete the signed recovery protocol in checklist §D.5. The evidence permits that review; "
@@ -1711,14 +1945,19 @@ def route(result: TransportResult | None, rf: RequestFunction, consistency: str)
     tail = " GO-2 is CONSUMED. There is no resend and no manual CAPTCHA answer."
     if result is None:
         if not rf.post_invoked:
-            return (f"The network call for the post was not made ({rf.refusal}). The rider stays active. "
-                    "Envelope Amendment 2, Part A may apply, once the script's records have been independently "
-                    "demonstrated (§2.1)." + tail)
+            gaps = part_a_gaps(list(events), list(attempt), rf.identity)
+            part = ("Envelope Amendment 2, Part A may apply, once the script's records have been independently "
+                    "demonstrated (§2.1)." if not gaps else
+                    "The saved records do not support Envelope Amendment 2, Part A: " + "; ".join(gaps) + ".")
+            return (f"The network call for the post was not made ({rf.refusal}). The rider stays active. " + part + tail)
         extra = ""
-        if rf.post and rf.post["form"] == "B" and not rf.answer_invoked:
-            extra = (" The saved response shows a created post awaiting verification, and no answer was sent. "
-                     "Record it as: created, pending, unverified, publication unresolved. Envelope Amendment 2, "
-                     "Part B covers it, and cannot be completed today.")
+        if rf.post and rf.post["form"] == "B":
+            gaps = part_b_gaps(list(events), list(attempt), rf.identity)
+            extra = (" The saved response shows a created post awaiting verification. Record it as: created, "
+                     "pending, unverified, publication unresolved. ")
+            extra += ("No answer was admitted. Envelope Amendment 2, Part B covers it, and cannot be completed "
+                      "today." if not gaps else
+                      "The saved records do not support Envelope Amendment 2, Part B: " + "; ".join(gaps) + ".")
         return ("Outcome unknown. Stop, keep the evidence, use the read-only commands, and escalate. The rider "
                 "stays active." + extra + tail)
     if result.outcome is TransportOutcome.FAILURE:
@@ -1741,15 +1980,20 @@ def route(result: TransportResult | None, rf: RequestFunction, consistency: str)
 def record_outcome(d: Deps, rf: RequestFunction, attempt: EventRecord, result: TransportResult | None,
                    error: BaseException | None) -> str:
     """C4-12. Only what was returned. Where nothing was returned, it says so."""
+    if not rf.worker_finished:
+        raise RuntimeError("an outcome may not be recorded while the send can still act")
     consistency, problems = publication_check(result, rf) if result else ("not applicable", [])
     summary = summarize_error(error, d.cleaner, "C4-10a or C4-11") if error else None
     facts = {
+        "worker_finished": rf.worker_finished,
         "attempt_boundary_crossed": bool(rf.entered_at),
         "start_saved": rf.start_saved,
+        "post_admitted": bool(rf.gate and rf.gate.post_admitted),
+        "answer_admitted": bool(rf.gate and rf.gate.answer_admitted),
         "post_network_function_invoked": rf.post_invoked,
         "answer_network_function_invoked": rf.answer_invoked,
         "refusal": rf.refusal,
-        "basis": "control flow inside this process",
+        "basis": "control flow inside this process, after the worker had ended",
     }
     value = lambda x: x.value if x is not None else None  # noqa: E731
     if result is not None:
@@ -1771,12 +2015,12 @@ def record_outcome(d: Deps, rf: RequestFunction, attempt: EventRecord, result: T
     else:
         event = {"event_type": "FROZEN", "freeze_reason": "execution ended before the attempt boundary",
                  "error": summary}
-    event.update(event_timestamp=d.stamp(), facts=facts)
+    event.update(event_timestamp=d.stamp(), facts=facts, attempt=rf.identity)
 
     for name, action in (
         ("attempt record", lambda: attempt.append(event)),
         ("evidence", lambda: rf.evidence.append({
-            "type": "SESSION_RESULT", "at": d.stamp(), "facts": facts, "timings": rf.timings(),
+            "type": "SESSION_RESULT", "at": d.stamp(), "attempt": rf.identity, "facts": facts, "timings": rf.timings(),
             "assessment": rf.post, "saved_response_check": consistency, "mismatches": problems,
             "captcha_attempt_records": [
                 {"outcome": r.outcome.value, "condition": r.condition_id.value, "action_id": r.action_id,
@@ -1789,6 +2033,7 @@ def record_outcome(d: Deps, rf: RequestFunction, attempt: EventRecord, result: T
         try:
             action()
         except SaveFailed as exc:
+            rf.problems.append(f"{name}: {exc}")
             d.say(f"WARNING: the {name} could not be saved ({exc}). Copy this screen before closing it.")
     if rf.problems:
         d.say("WARNING: some evidence could not be saved: " + "; ".join(rf.problems))
@@ -1803,7 +2048,11 @@ def record_outcome(d: Deps, rf: RequestFunction, attempt: EventRecord, result: T
             d.say("Response as received: " + json.dumps(d.cleaner.clean(result.platform_response), indent=2))
     if rf.entered_at:
         d.say(f"For GO-2's consumed_at: {rf.entered_at}")
-    return route(result, rf, consistency)
+    try:                                          # judged on what is actually on disk
+        saved_events, saved_attempt = rf.evidence.events(), attempt.events()
+    except RecordUnreadable:
+        saved_events, saved_attempt = [], []
+    return route(result, rf, consistency, saved_events, saved_attempt)
 
 
 # ───────────────────────────── The commands ──────────────────────────────────
@@ -1882,10 +2131,10 @@ def cmd_init_safety(d: Deps, args: argparse.Namespace) -> None:
             raise Stop("This is not a first-time setup. Production records already exist: " + ", ".join(found))
         commit = d.git.fetch_main()
         checked = d.git.go2_history(commit)
-        for at, path in checked:
-            state = signature_state(d.git.blob(at, path)[1].decode("utf-8", "replace"))
+        for path, blob_id in checked:
+            state = signature_state(d.git.run("cat-file", "blob", blob_id).decode("utf-8", "replace"))
             if state != "unsigned":
-                raise Stop(f"First-time setup is no longer possible: {path} reads as {state} at {at[:12]}.")
+                raise Stop(f"First-time setup is no longer possible: a version of {path} reads as {state}.")
         name = require_text(d, "Your name:")
         statement = "No live first-post session has been run from this or any other copy"
         confirm(d, statement + ".", "CONFIRM")
@@ -2049,29 +2298,72 @@ def _close_session(s: Session, end: dict) -> None:
         s.d.say(f"WARNING: the session could not be closed in the records ({exc}). The next start may be blocked.")
 
 
-def _entry_checks(s: Session) -> tuple[dict, str, Deadline, dict | None]:
-    """C4-2 and Gates 1-4 (attempt record only). Shared by `live` and `rerun`."""
-    d, go2 = s.d, s.go2
-    head = d.git.head()
-    if head != go2.fields["execution_candidate_commit"]:
+def _checkout(s: Session) -> str:
+    head = s.d.git.head()
+    if head != s.go2.fields["execution_candidate_commit"]:
         raise Stop("The checked-out commit is not the one GO-2 names.")
-    if d.git.changes():
+    if s.d.git.changes():
         raise Stop("The working folder is not clean.")
-    deadline = Deadline(d.clock, go2.expires_at)      # Gate 1 is parse_go2: signed and complete
+    return head
+
+
+def _early_checks(s: Session) -> None:
+    """Saves the operator's time. It stands in for no gate: C4-6 performs every gate again, in full."""
+    if Deadline(s.d.clock, s.go2.expires_at).passed():
+        raise Stop("GO-2 has expired.")
+    _payload_check(s)
+    try:
+        state, reason = load_attempt(s.d, s.go2.action_id)[1]
+    except RecordUnreadable as exc:
+        raise Stop(f"The attempt record or its evidence cannot be read ({exc}).") from exc
+    if state != "available":
+        raise Stop(f"GO-2 is {state.upper()}: {reason}.")
+
+
+def _payload_check(s: Session) -> dict:
+    payload = load_payload(s.d)
+    if canonical_payload_hash(payload) != s.go2.fields["authorized_payload_hash"]:
+        raise Stop("The post text is not the text GO-2 authorizes.")
+    return payload
+
+
+def _gates_1_to_4(s: Session, key: str | None = None) -> tuple[dict, str, Deadline, dict | None]:
+    """Gates 1-3, and Gate 4's attempt record, at their signed place and in order. The evaluation
+    history, the rest of Gate 4, is judged by the caller, because `rerun` needs it to be uncertain."""
+    d, go2 = s.d, s.go2
+    again = read_go2(d, go2.source["path"])       # signed and complete, read again now
+    if not go2.same_file(again.source):
+        raise Stop("Gate 1: GO-2 changed on origin/main during this session.")
+    s.step("GATE-1", "GO-2 exists and is signed.")
+    deadline = Deadline(d.clock, go2.expires_at)
     if deadline.passed():
         raise Stop("Gate 2: GO-2 has expired.")
-    payload = load_payload(d)
-    if canonical_payload_hash(payload) != go2.fields["authorized_payload_hash"]:
-        raise Stop("Gate 3: the post text is not the text GO-2 authorizes.")
-    if s.policy.config_version != go2.fields["authorized_config_version"]:
-        raise Stop("Gate 3: the configuration version is not the one GO-2 authorizes.")
+    s.step("GATE-2", "GO-2 has not expired.")
+
+    head = _checkout(s)
+    payload = _payload_check(s)
+    policy = load_policy(d)
+    if policy.config_version != go2.fields["authorized_config_version"] or policy != s.policy:
+        raise Stop("Gate 3: the configuration is not the one GO-2 authorizes.")
+    if key is not None and load_key(d) != key:
+        raise Stop("Gate 3: the API key in .env changed during this session.")
+    confirm(d, "Gate 3: confirm that the API key in .env is the same credential that was in place when you signed "
+               "this GO-2, and that it has not been replaced or rotated since. The key itself is not shown or "
+               "recorded.", "SAME KEY")
+    s.log.append({"type": "CREDENTIAL_CONFIRMATION", "at": d.stamp(), "session_id": s.session_id,
+                  "statement": "the operator confirmed that the credential is unchanged since GO-2 was signed",
+                  "typed": "SAME KEY"})
+    s.step("GATE-3", "Code, configuration, post text, action and credential are as GO-2 authorizes.")
+
     try:
-        attempt = EventRecord.read(d.paths.attempt(go2.action_id))
+        attempt, (state, reason) = load_attempt(d, go2.action_id)
     except RecordUnreadable as exc:
-        raise Stop(f"Gate 4: the attempt record cannot be read ({exc}).") from exc
-    state, reason = attempt_state(attempt)
+        raise Stop(f"Gate 4: the attempt record or its evidence cannot be read ({exc}).") from exc
     if state != "available":
         raise Stop(f"Gate 4: GO-2 is {state.upper()}: {reason}.")
+    if attempt is not None and (attempt.get("action_id") != go2.action_id
+                                or not go2.same_file(attempt.get("go2_reference"))):
+        raise Stop("Gate 4: the attempt record belongs to a different authorization.")
     return payload, head, deadline, attempt
 
 
@@ -2087,7 +2379,8 @@ def _live(s: Session) -> str:
     version = policy.config_version
 
     s.step("C4-1", "Session open, in this terminal.")
-    payload, head, go2_deadline, attempt_data = _entry_checks(s)
+    head = _checkout(s)
+    _early_checks(s)
     s.step("C4-2", f"The working folder is clean and at {head[:12]}.")
     if s.switch.engaged:
         raise Stop("The kill switch is engaged.")
@@ -2122,6 +2415,7 @@ def _live(s: Session) -> str:
                "yours, and that no other copy of this repository is in use.", "CONFIRM")
     s.step("C4-5", "The rider and the earlier records are confirmed.")
 
+    payload, head, go2_deadline, attempt_data = _gates_1_to_4(s, key)
     history = inspect_history(d, go2.action_id, attempt_exists=attempt_data is not None)
     if history.status == "void":
         raise Stop(f"Gate 4: GO-2 is VOID: {history.reason}. Nothing restores it.")
@@ -2134,16 +2428,20 @@ def _live(s: Session) -> str:
         confirm(d, statement + ".", "CONFIRM")
         opening["no_earlier_record_confirmation"] = {
             "statement": statement, "typed": "CONFIRM", "at": d.stamp()}
+    s.step("GATE-4", "The attempt record and the whole evaluation history permit entry.")
     others = []
     for path in sorted(d.paths.state.glob("*.json")):
         if path in (d.paths.kill, d.paths.payload, d.paths.attempt(go2.action_id)):
             continue
         try:
-            others.append(f"{path.stem}: {attempt_state(EventRecord.read(path))[0]}")
+            others.append(f"{path.stem}: {load_attempt(d, path.stem)[1][0]}")
         except RecordUnreadable:
             others.append(f"{path.stem}: unreadable")
     d.say("Other attempt records on this computer: " + (", ".join(others) or "none"))
     confirm(d, "Gate 5: confirm that you know of no unresolved outcome for this action.", "CONFIRM")
+    s.step("GATE-5", "The operator knows of no unresolved outcome.")
+    if s.switch.engaged:
+        raise Stop("Gate 6: the kill switch is engaged.")
     s.step("C4-6", "Gates 1-5 passed. Gate 6 was performed at C4-2 to C4-4 in this entry.")
 
     number = history.count + 1
@@ -2226,11 +2524,12 @@ def _mark_and_send(s: Session, transport: MoltbookHTTPTransport, rf: RequestFunc
         s.step("C4-10", "The attempt record was read back and matches.")
         gate = AdmissionGate(s.switch)
         assert ELIGIBILITY_AGE_LIMIT_MS is not None
-        rf.arm(gate, attempt, envelope, go2_deadline, ELIGIBILITY_AGE_LIMIT_MS)
+        rf.arm(gate, attempt, envelope, go2_deadline, ELIGIBILITY_AGE_LIMIT_MS, s.session_id)
         s.step("C4-10a", "Reading eligibility, then sending (C4-11). Type KILL and press Enter to stop.")
         result, error = send_with_operator(d, transport, envelope, gate, go2.operator)
     except BaseException as exc:  # noqa: BLE001 - whatever happened, it is recorded below
         error = exc
+    rf.worker_finished = True        # send_with_operator() returns only once the worker has ended
     message = record_outcome(d, rf, attempt, result, error)
     try:
         s.step("C4-12", "The outcome is recorded.")
@@ -2243,9 +2542,9 @@ def _mark_and_send(s: Session, transport: MoltbookHTTPTransport, rf: RequestFunc
 def cmd_rerun(d: Deps, args: argparse.Namespace) -> None:
     """C4 Amendment 2 §4. It never builds a transport and never sends."""
     with open_session(d, args, "rerun") as s:
-        payload, head, _, attempt_data = _entry_checks(s)
+        payload, head, _, attempt_data = _gates_1_to_4(s)
         go2 = s.go2
-        s.step("GATE-4", "Gates 1-3 passed. Looking at the evaluation history.")
+        s.step("GATE-4", "Stopped here to look at the evaluation history.")
         history = inspect_history(d, go2.action_id, attempt_exists=attempt_data is not None)
         if history.status == "void":
             raise Stop(f"GO-2 is VOID: {history.reason}. A rerun cannot restore it.")
@@ -2290,18 +2589,45 @@ def cmd_rerun(d: Deps, args: argparse.Namespace) -> None:
     d.say("This entry has ended. Nothing was sent and no approval was made. Start again with live.")
 
 
-def _after_a_send(d: Deps, action_id: str) -> tuple[EventRecord, list[dict]]:
+def _after_a_send(d: Deps, action_id: str) -> tuple[EventRecord, list[dict], dict]:
     if not re.fullmatch(r"[0-9a-f-]{36}", action_id) or is_dry_run_id(action_id):
         raise Stop("--action-id is not a GO-2 action ID.")
     try:
-        state, _ = attempt_state(EventRecord.read(d.paths.attempt(action_id)))
+        attempt, (state, _) = load_attempt(d, action_id)
         evidence = EventRecord(d.paths.evidence(action_id), {"action_id": action_id}, d.cleaner)
         events = evidence.events()
     except RecordUnreadable as exc:
         raise Stop(f"The records cannot be read: {exc}.") from exc
-    if state != "consumed":
+    if state != "consumed" or attempt is None:
         raise Stop("No governed post has been attempted under that action ID.")
-    return evidence, events
+    if attempt.get("action_id") != action_id:
+        raise Stop("The attempt record names a different action ID.")
+    return evidence, events, attempt
+
+
+def attempted_payload(d: Deps, attempt: dict) -> tuple[dict, str]:
+    """The text that was authorized for this attempt, from its approval file. The current payload.json
+    is used only if it is the same text by hash."""
+    wanted = attempt.get("payload_hash")
+    markers = [e for e in attempt["events"] if e.get("event_type") == "ATTEMPT_IN_PROGRESS"]
+    trace_id = str(markers[-1].get("approval_trace_id")) if markers else ""
+    match = re.fullmatch(re.escape(APPROVAL_PREFIX) + r"([0-9a-f]{64})", trace_id)
+    if match:
+        try:
+            blob = (d.paths.approvals / f"{match[1]}.json").read_bytes()
+            content = json.loads(blob)
+            if (hashlib.sha256(blob).hexdigest() == match[1] and content["action_id"] == attempt["action_id"]
+                    and canonical_payload_hash(content["payload"]) == wanted):
+                return content["payload"], f"approvals/{match[1]}.json"
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    try:
+        payload = load_payload(d)
+    except Stop:
+        payload = None
+    if payload is not None and canonical_payload_hash(payload) == wanted:
+        return payload, "payload.json, whose hash matches the attempt record"
+    raise Stop("The text authorized for that attempt cannot be established, so a lookup would prove nothing.")
 
 
 def _reader(d: Deps, rf: RequestFunction) -> MoltbookHTTPTransport:
@@ -2312,8 +2638,8 @@ def _reader(d: Deps, rf: RequestFunction) -> MoltbookHTTPTransport:
 
 def cmd_lookup(d: Deps, args: argparse.Namespace) -> None:
     with exclusive(d.paths.lock):
-        evidence, events = _after_a_send(d, args.action_id)
-        payload = load_payload(d)
+        evidence, events, attempt = _after_a_send(d, args.action_id)
+        payload, payload_source = attempted_payload(d, attempt)
         saved_id = _saved_post_id(events, required=False)
         result = _reader(d, RequestFunction(d, "lookup", evidence)).read_feed()
         body = result.platform_response if isinstance(result.platform_response, dict) else {}
@@ -2323,6 +2649,8 @@ def cmd_lookup(d: Deps, args: argparse.Namespace) -> None:
         matches = [p.get("id") for p in posts or [] if isinstance(p, dict) and (
             (saved_id and p.get("id") == saved_id) or p.get("title") == payload["title"])] if completed else []
         finding = {
+            "action_id": args.action_id, "payload_hash": attempt["payload_hash"],
+            "payload_source": payload_source, "title_searched_for": payload["title"],
             "completed": completed, "searched": "GET /posts, one page, the platform's default order",
             "posts_seen": len(posts) if completed else None, "matched_by": "saved post ID or exact title",
             "matches": matches, "more_pages_exist": body.get("has_more"),
@@ -2349,20 +2677,22 @@ def _saved_post_id(events: list[dict], *, required: bool = True) -> str | None:
 
 def cmd_read_post(d: Deps, args: argparse.Namespace) -> None:
     with exclusive(d.paths.lock):
-        evidence, events = _after_a_send(d, args.action_id)
+        evidence, events, _ = _after_a_send(d, args.action_id)
         post_id = _saved_post_id(events)
         saved = next(e for e in events if e.get("type") == "POST_RESPONSE")
         block = saved["response"]["body"]["post"].get("verification")
         expires = block.get("expires_at") if isinstance(block, dict) else None
         rf = RequestFunction(d, "read-post", evidence, post_id=post_id)
         # The transport has no single-post read. It supplies only the authorization header here.
-        response = rf("GET", f"/posts/{post_id}", None, _reader(d, rf)._auth_headers())
-        try:
-            passed: bool | None = d.clock.now() >= datetime.fromisoformat(str(expires).replace("Z", "+00:00"))
-        except (TypeError, ValueError):
-            passed = None
-        finding = {"post_id": post_id, "status_code": response.status_code, "challenge_expires_at": expires,
-                   "challenge_expiry_had_passed": passed,
+        headers = _reader(d, rf)._auth_headers()
+        expiry = _time(expires)
+        started = d.clock.now()                   # read before the request, never after
+        passed = started >= expiry if expiry else None
+        response = rf("GET", f"/posts/{post_id}", None, headers)
+        finding = {"action_id": args.action_id, "post_id": post_id, "status_code": response.status_code,
+                   "read_started_at": iso(started), "read_finished_at": d.stamp(),
+                   "platform_date": response.headers.get("date"), "challenge_expires_at": expires,
+                   "challenge_expired_before_the_read_began": passed,
                    "could_not_see": "anything the platform does not report about this post"}
         evidence.append({"type": "READ_POST_FINDING", "at": d.stamp(), **finding})
     d.say(json.dumps({**finding, "body": d.cleaner.clean(response.body)}, indent=2))

@@ -204,6 +204,7 @@ class World:
         self.set_payload(PAYLOAD)
         (self.root / ".env").write_text(f"MOLTBOOK_API_KEY={KEY}\n")
         self.gates = []
+        self.expires = self.clock.now() + timedelta(hours=1)      # one GO-2 keeps one expiry
         world = self
 
         class SeenGate(fp.AdmissionGate):
@@ -239,7 +240,7 @@ class World:
             "authorized_payload_hash": fp.canonical_payload_hash(PAYLOAD),
             "authorized_execution_commit": self.commit,
             "authorized_config_version": fp.load_policy(self.d).config_version,
-            "authorization_expires_at": (self.clock.now() + timedelta(hours=1) if expires is None
+            "authorization_expires_at": (self.expires if expires is None
                                          else expires).isoformat() if not isinstance(expires, str) else expires,
             "consumed_at": "", **fields}
         if drop:
@@ -354,7 +355,8 @@ def test_clean_post_with_no_verification_asked_for(ready):
 def test_steps_are_shown_and_logged_in_the_signed_order(ready):
     ready.live()
     steps = [e["step"] for e in ready.events("session") if e["type"] == "STEP"]
-    assert steps == ["C4-1", "C4-2", "C4-3", "C4-4", "C4-4a", "C4-5", "C4-6", "C4-6a", "C4-6b", "C4-6c",
+    assert steps == ["C4-1", "C4-2", "C4-3", "C4-4", "C4-4a", "C4-5",
+                     "GATE-1", "GATE-2", "GATE-3", "GATE-4", "GATE-5", "C4-6", "C4-6a", "C4-6b", "C4-6c",
                      "C4-7", "C4-8", "C4-8a", "C4-8b", "C4-9", "C4-10", "C4-10a", "C4-12", "C4-13"]
     assert all(f"[{s}]" in ready.out for s in steps)
 
@@ -663,6 +665,11 @@ def test_a_failed_fetch_stops_and_no_older_copy_is_used(ready):
 
 def test_a_changed_go2_file_stops(ready):
     ready.publish(expires=ready.clock.now() + timedelta(hours=9))
+    assert ready.live() == 1 and "different signed authorization" in ready.out
+
+
+def test_an_edited_go2_file_with_the_same_authorization_also_stops_an_open_log(ready):
+    ready.publish(text=ready.go2_text().replace("# GO-2", "# GO-2 edited"))
     assert ready.live() == 1 and "changed since" in ready.out
 
 
@@ -852,9 +859,24 @@ def test_a_claimed_clean_result_with_missing_scans_is_not_believed(ready):
 
 # ───────────────────────── Attempt record and crash evidence ─────────────────
 
+SOURCE = {"commit_sha": "c", "path": GO2, "blob_id": "b", "sha256": "s"}
+
+
+def frozen_record(*events, **fixed):
+    base = [{"event_type": "ATTEMPT_IN_PROGRESS", "event_timestamp": "2027-01-02T10:00:00+00:00",
+             "transmission_attempt_at": None},
+            {"event_type": "FROZEN", "event_timestamp": "2027-01-02T10:00:01+00:00", "freeze_reason": "why",
+             "facts": {"attempt_boundary_crossed": False}}]
+    return {"action_id": ACTION, "go2_reference": SOURCE, **fixed, "events": [*base, *events]}
+
+
 def recovery(**changes):
-    return {"event_type": "RECOVERED_TO_AVAILABLE", **{f: "x" for f in fp._RECOVERY_FIELDS},
-            "previous_state": "FROZEN", "resulting_state": "AVAILABLE", **changes}
+    return {"event_type": "RECOVERED_TO_AVAILABLE", "action_id": ACTION, "go2_reference": {**SOURCE, "commit_sha": "d"},
+            "previous_state": "FROZEN", "resulting_state": "AVAILABLE", "freeze_reason": "why",
+            "recovery_evidence_reference": "evidence/x.json, event 2",
+            "recovery_evidence_summary": "EligibilityInvalid was raised by check_eligibility()",
+            "recovered_by_operator": "Kevin Brown", "recovered_at": "2027-01-02T11:00:00+00:00",
+            **fp.RECOVERY_STATEMENTS, **changes}
 
 
 @pytest.mark.parametrize("events,state", [
@@ -862,12 +884,75 @@ def recovery(**changes):
     ([{"event_type": "ATTEMPT_IN_PROGRESS"}, {"event_type": "FROZEN"}], "frozen"),
     ([{"event_type": "ATTEMPT_IN_PROGRESS"}, {"event_type": "CONSUMED"}], "consumed"),
     ([{"event_type": "CONSUMED"}, recovery()], "consumed"),
-    ([{"event_type": "FROZEN"}, recovery()], "available"),
-    ([{"event_type": "FROZEN"}, recovery(recovery_evidence_summary="")], "unclear"),
-    ([recovery()], "unclear"), ([], "unclear"), ([{"event_type": "ODD"}], "unclear"),
+    ([{"event_type": "ATTEMPT_IN_PROGRESS"}, {"event_type": "ATTEMPT_IN_PROGRESS"}], "unclear"),
+    ([{"event_type": "FROZEN"}], "unclear"), ([recovery()], "unclear"), ([], "unclear"),
+    ([{"event_type": "ODD"}], "unclear"),
 ])
 def test_attempt_states(events, state):
     assert fp.attempt_state({"events": events})[0] == state
+
+
+def test_b3_a_valid_recovery_is_accepted_and_a_new_entry_freezes_again():
+    now = fp._time("2027-01-02T12:00:00+00:00")
+    assert fp.attempt_state(frozen_record(recovery()), now=now)[0] == "available"
+    again = frozen_record(recovery(), {"event_type": "ATTEMPT_IN_PROGRESS"})
+    assert fp.attempt_state(again, now=now)[0] == "frozen"
+
+
+@pytest.mark.parametrize("changes", [
+    {"go2_reference": {**SOURCE, "sha256": "other"}}, {"go2_reference": {**SOURCE, "path": OLD_GO2}},
+    {"go2_reference": "GO-2"}, {"go2_reference": {}}, {"action_id": "other"},
+    {"request_fn_not_invoked_statement": "self._request_fn(...) was invoked."},
+    {"request_fn_not_invoked_statement": "x"}, {"recovery_limits_statement": "x"},
+    {"request_fn_invoked": True}, {"previous_state": "CONSUMED"}, {"resulting_state": "FROZEN"},
+    {"freeze_reason": "another reason"}, {"recovery_evidence_summary": ""}, {"recovery_evidence_reference": "TBD"},
+    {"recovered_at": "2027-01-02T09:00:00+00:00"}, {"recovered_at": "2027-01-02T13:00:00+00:00"},
+    {"recovered_at": "yesterday"}, {"recovered_at": "2027-01-02T11:00:00"},
+])
+def test_b3_a_recovery_that_is_unbound_or_contradictory_is_refused(changes):
+    now = fp._time("2027-01-02T12:00:00+00:00")
+    record = frozen_record(recovery(**changes))
+    assert fp.attempt_state(record, now=now)[0] == "unclear"
+    # A later valid one does not hide it.
+    record["events"] += [{"event_type": "ATTEMPT_IN_PROGRESS", "event_timestamp": "2027-01-02T11:10:00+00:00"}]
+    assert fp.attempt_state(record, now=now)[0] == "unclear"
+
+
+@pytest.mark.parametrize("where", [
+    {"transmission_attempt_at": "2027-01-02T11:00:00+00:00"}, {"facts": {"attempt_boundary_crossed": True}}])
+def test_b3_a_recovery_that_records_a_crossing_means_consumed(where):
+    assert fp.attempt_state(frozen_record(recovery(**where)))[0] == "consumed"
+
+
+@pytest.mark.parametrize("event", [{"type": k} for k in fp._CROSSED_EVENTS]
+                         + [{"type": "SESSION_RESULT", "facts": {"attempt_boundary_crossed": True}}])
+def test_b3_evidence_of_a_crossing_cannot_be_recovered_from(ready, event):
+    ready.platform.routes[("GET", "/agents/status")] = response(500, {})
+    ready.live()
+    data = ready.read(ready.paths.attempt(ACTION))
+    data["events"].append(recovery(go2_reference=data["go2_reference"], recovered_at=fp.iso(ready.clock.now()),
+                                   freeze_reason=data["events"][-1]["freeze_reason"]))
+    ready.paths.attempt(ACTION).write_text(json.dumps(data))
+    ready.d.clock.advance(1)
+    assert fp.load_attempt(ready.d, ACTION)[1][0] == "available"
+    evidence = ready.read(ready.paths.evidence(ACTION))
+    evidence["events"].append(event)
+    ready.paths.evidence(ACTION).write_text(json.dumps(evidence))
+    assert fp.load_attempt(ready.d, ACTION)[1][0] == "consumed"
+    assert ready.live() == 1 and "CONSUMED" in ready.out
+
+
+def test_b3_a_real_frozen_entry_can_be_recovered_and_then_sends_once(ready):
+    ready.platform.routes[("GET", "/agents/status")] = response(500, {})
+    ready.live()
+    assert ready.live() == 1 and "FROZEN" in ready.out
+    data = ready.read(ready.paths.attempt(ACTION))
+    data["events"].append(recovery(go2_reference=data["go2_reference"], recovered_at=fp.iso(ready.clock.now()),
+                                   freeze_reason=data["events"][-1]["freeze_reason"]))
+    ready.paths.attempt(ACTION).write_text(json.dumps(data))
+    ready.clock.advance(1)
+    ready.platform.routes[("GET", "/agents/status")] = claimed
+    assert ready.live() == 0 and ready.kinds("attempt")[-3:] == ["ATTEMPT_IN_PROGRESS", "CONSUMED", "OUTCOME"]
 
 
 def test_a_frozen_or_unreadable_attempt_record_blocks(ready):
@@ -921,7 +1006,7 @@ class Crash(BaseException):
 
 
 @pytest.mark.parametrize("when", ["before", "after"])
-@pytest.mark.parametrize("nth", range(0, 48, 3))
+@pytest.mark.parametrize("nth", range(0, 57, 3))
 def test_a_crash_at_any_save_never_permits_a_second_send(ready, monkeypatch, when, nth):
     """Dies before or after the nth save of a live run, then starts again."""
     real, count, dead = fp._write_and_replace, [0], [False]
@@ -1553,7 +1638,7 @@ def armed(w):
                                          governance_config_version="v", action_id=ACTION)
     rf = fp.RequestFunction(d, "live", evidence)
     rf.arm(fp.AdmissionGate(fp.KillSwitch()), attempt, envelope,
-           fp.Deadline(d.clock, d.clock.now() + timedelta(hours=1)), LIMIT_MS)
+           fp.Deadline(d.clock, d.clock.now() + timedelta(hours=1)), LIMIT_MS, "session")
     return rf
 
 
@@ -1873,7 +1958,7 @@ def test_read_post_uses_only_the_saved_id_and_changes_nothing_else(ready):
     ready.platform.routes[("GET", f"/posts/{POST_ID}")] = response(404, {"success": False, "error": "not found"})
     assert ready.run("read-post", "--action-id", ACTION) == 0
     finding = ready.events("evidence")[-1]
-    assert finding["status_code"] == 404 and finding["challenge_expiry_had_passed"] is False
+    assert finding["status_code"] == 404 and finding["challenge_expired_before_the_read_began"] is False
     assert ready.platform.paths[-1] == f"GET /posts/{POST_ID}"
     assert state_without_evidence(ready) == before and "discharge a rider" in ready.out
 
@@ -1913,3 +1998,420 @@ def test_the_script_imports_the_governed_code_and_does_not_copy_it():
     for name in ("def scan_content", "def scan_links", "def scan_identity", "def resolve(", "def real_request",
                  "def solve_captcha", "urlopen("):
         assert name not in source
+
+
+# ─────────── Regression tests for the independent build review of c1b39d3 ─────
+
+class BrokenListener(FakeListener):
+    """The keyboard fails with an ordinary error, not a Ctrl+C."""
+
+    def __init__(self, world, at):
+        super().__init__()
+        self.world, self.at = world, at
+
+    def poll(self, seconds):
+        time.sleep(0.001)
+        if self.at in self.world.platform.paths:
+            raise OSError("the console went away")
+        return False
+
+
+def with_listener(w, make):
+    real = World.new_process
+
+    def new(self):
+        d = real(self)
+        d.listener = self.listener = make()
+        return d
+    w.monkeypatch.setattr(World, "new_process", new)
+
+
+@pytest.mark.parametrize("at,then", [("GET /agents/status", "POST /posts"), ("POST /posts", "POST /verify")])
+def test_b1_a_failed_keyboard_never_ends_the_wait(ready, at, then):
+    """The listener fails while a request is in flight. Nothing may be recorded until the work is over."""
+    with_listener(ready, lambda: BrokenListener(ready, at))
+    route = tuple(at.split(" "))
+    normal = ready.platform.routes[route]
+    ready.platform.routes[route] = lambda: (time.sleep(0.3), normal())[1]
+    held = []
+    ready.on_save(lambda path, data: held.append(threading.active_count())
+                  if b"SESSION_RESULT" in data or b"SESSION_CLOSED" in data[-400:] else None)
+    alive = []
+    real = fp.record_outcome
+
+    def record(*args):
+        alive.append([t.name for t in threading.enumerate() if t.name == "m7-first-post-send"])
+        return real(*args)
+    ready.monkeypatch.setattr(fp, "record_outcome", record)
+    assert ready.live() == 0, ready.out
+    assert alive == [[]]
+    assert then in ready.platform.paths and "keyboard cannot be read" in ready.out
+    facts = ready.result["facts"]
+    assert facts["worker_finished"] and facts["post_network_function_invoked"] and facts["answer_network_function_invoked"]
+    assert ready.events("attempt")[-1]["publication_status"] == "published"
+    assert not any(e["type"] == "ENGAGED" for e in ready.kill_events)      # no new automated trigger
+
+
+def test_b1_ctrl_c_still_kills_after_the_keyboard_is_lost(ready):
+    class LostThenInterrupted(FakeListener):
+        def poll(self, seconds):
+            raise OSError("gone")
+    with_listener(ready, LostThenInterrupted)
+    real, sent = threading.Thread.join, []
+
+    def join(self, timeout=None):
+        if self.name == "m7-first-post-send" and timeout and not sent:
+            sent.append(1)
+            raise KeyboardInterrupt
+        return real(self, timeout)
+    ready.monkeypatch.setattr(threading.Thread, "join", join)
+
+    def slow():
+        end = time.time() + 5
+        while not ready.gates[-1].switch.engaged and time.time() < end:
+            time.sleep(0.002)
+        return claimed()
+    ready.platform.routes[("GET", "/agents/status")] = slow
+    ready.live()
+    assert "KILL is in effect" in ready.out and "POST /posts" not in ready.platform.paths
+
+
+def test_b1_a_screen_that_fails_never_ends_the_wait(ready):
+    ready.platform.routes[("POST", "/posts")] = lambda: (setattr(ready.listener, "kill", True), time.sleep(0.2), pending())[2]
+    real = FakeConsole.say
+
+    def say(self, text=""):
+        if "KILL is in effect" in text:
+            raise OSError("screen")
+        real(self, text)
+    ready.monkeypatch.setattr(FakeConsole, "say", say)
+    ready.live()
+    assert ready.result["facts"]["worker_finished"] and "POST /verify" not in ready.platform.paths
+
+
+def test_b1_a_worker_that_cannot_start_leaves_go2_frozen(ready):
+    ready.monkeypatch.setattr(threading.Thread, "start", lambda self: (_ for _ in ()).throw(RuntimeError("no threads")))
+    ready.live()
+    assert ready.kinds("attempt")[-1] == "FROZEN" and ready.platform.calls == []
+
+
+def test_b1_an_outcome_cannot_be_recorded_before_the_worker_ends(world):
+    rf = armed(world)
+    with pytest.raises(RuntimeError, match="still act"):
+        fp.record_outcome(world.d, rf, rf.attempt, None, None)
+
+
+def test_b1_the_lock_is_held_until_the_worker_ends(ready):
+    with_listener(ready, lambda: BrokenListener(ready, "GET /agents/status"))
+    seen = []
+
+    def slow():
+        time.sleep(0.2)
+        try:
+            with fp.exclusive(ready.paths.lock):
+                seen.append("free")
+        except fp.Stop:
+            seen.append("held")
+        return pending()
+    ready.platform.routes[("POST", "/posts")] = slow
+    ready.live()
+    assert seen == ["held"]
+
+
+def test_b2_admission_and_invocation_are_recorded_separately_and_bound(ready):
+    ready.live()
+    facts, identity = ready.result["facts"], ready.result["attempt"]
+    assert all(facts[k] is True for k in ("post_admitted", "post_network_function_invoked", "answer_admitted",
+                                          "answer_network_function_invoked"))
+    assert identity["action_id"] == ACTION and identity["approval_trace_id"].startswith(fp.APPROVAL_PREFIX)
+    consumed = next(e for e in ready.events("attempt") if e["event_type"] == "CONSUMED")
+    bound = [e for e in ready.events("evidence")] + [consumed, ready.events("attempt")[-1]]
+    assert all(e["attempt"] == identity for e in bound)
+
+
+def test_b2_a_repeated_answer_is_not_recorded_as_withheld(world):
+    rf = armed(world)
+    rf("GET", "/agents/status", None, {})
+    rf("POST", "/posts", PAYLOAD, {})
+    rf("POST", "/verify", {"verification_code": CODE, "answer": "15.00"}, {})
+    with pytest.raises(fp.VerificationWithheld):
+        rf("POST", "/verify", {"verification_code": CODE, "answer": "15.00"}, {})
+    kinds = [e["type"] for e in rf.evidence.events()]
+    assert "ANSWER_REPEAT_REFUSED" in kinds and "ANSWER_WITHHELD" not in kinds
+
+
+def unreadable_captcha():
+    answer = pending()
+    answer.body["post"]["verification"]["challenge_text"] = "no numbers"
+    return answer
+
+
+def test_b2_part_b_is_named_only_on_complete_saved_evidence(ready):
+    ready.platform.routes[("POST", "/posts")] = unreadable_captcha
+    ready.live()
+    assert "No answer was admitted. Envelope Amendment 2, Part B covers it" in ready.out
+    events, attempt, identity = ready.events("evidence"), ready.events("attempt"), ready.result["attempt"]
+    assert fp.part_b_gaps(events, attempt, identity) == []
+
+    def broken(change):
+        copied = copy.deepcopy(events)
+        change(copied)
+        return fp.part_b_gaps(copied, attempt, identity)
+    result = lambda es: next(e for e in es if e["type"] == "SESSION_RESULT")  # noqa: E731
+    changes = [
+        lambda es: result(es)["facts"].update(answer_admitted=True), lambda es: result(es)["facts"].pop("answer_admitted"),
+        lambda es: result(es)["facts"].update(answer_network_function_invoked=True),
+        lambda es: result(es)["facts"].update(worker_finished=False), lambda es: result(es).update(unsaved=["x"]),
+        lambda es: result(es)["attempt"].update(session_id="other"), lambda es: es.remove(result(es)),
+        lambda es: es.append({"type": "ANSWER_RESPONSE"}), lambda es: es.append({"type": "ANSWER_REPEAT_REFUSED"}),
+        lambda es: es.remove(next(e for e in es if e["type"] == "POST_RESPONSE")),
+        lambda es: result(es)["assessment"].update(form=None),
+    ]
+    assert all(broken(c) for c in changes)
+    assert fp.part_b_gaps(events, [*attempt, {"event_type": "OUTCOME"}], identity)
+    assert fp.part_b_gaps(events, [], identity) and fp.part_b_gaps(events, attempt, None)
+
+
+def test_b2_part_b_is_not_named_when_evidence_is_missing(ready):
+    ready.platform.routes[("POST", "/posts")] = unreadable_captcha
+    ready.on_save(lambda path, data: (_ for _ in ()).throw(OSError("x"))
+                  if path == ready.paths.evidence(ACTION) and b"SESSION_RESULT" in data else None)
+    ready.live()
+    assert "do not support Envelope Amendment 2, Part B" in ready.out and "Part B covers it" not in ready.out
+
+
+def test_b2_part_a_is_named_only_on_complete_saved_evidence(ready):
+    ready.on_start_save(lambda: ready.clock.advance(301))
+    ready.live()
+    assert "Part A may apply" in ready.out
+    events, attempt, identity = ready.events("evidence"), ready.events("attempt"), ready.result["attempt"]
+    assert fp.part_a_gaps(events, attempt, identity) == []
+    assert fp.part_a_gaps([*events, {"type": "POST_RESPONSE"}], attempt, identity)
+    assert fp.part_a_gaps([e for e in events if e["type"] != "ADMISSION_REFUSED"], attempt, identity)
+    assert fp.part_a_gaps(events, [*attempt, {"event_type": "CONSUMED", "attempt": {"session_id": "z"}}], identity)
+    edited = copy.deepcopy(events)
+    edited[-1]["facts"]["post_admitted"] = True
+    assert fp.part_a_gaps(edited, attempt, identity)
+
+
+@pytest.mark.parametrize("how", ["deleted", "unsigned again"])
+def test_b4_a_signed_go2_that_disappeared_must_still_be_resolved(world, how):
+    world.run("init-safety")
+    gone = "docs/m7_go2_decision_2026-12-01.md"
+    world.publish(text="Authorized by (operator): Kevin Brown\n", path=gone)
+    if how == "deleted":
+        git(world.author, "rm", "-q", gone)
+        listed = {OLD_GO2: "never signed"}
+    else:
+        world.publish(text="Authorized by (operator): [BLANK - operator only]\n", path=gone)
+        listed = {OLD_GO2: "never signed", gone: "never signed"}
+    world.publish(earlier=listed)
+    assert world.run("open-log", "--go2", GO2) == 1 and gone in world.out
+    world.publish(earlier={OLD_GO2: "never signed", gone: "retired - docs/x.md"})
+    assert world.run("open-log", "--go2", GO2) == 0, world.out
+
+
+def test_b4_a_go2_file_cannot_be_reused_for_a_different_authorization(world):
+    world.run("init-safety")
+    world.publish(authorized_action_id=ACTION.replace("1", "7"), expires="2099-01-01T00:00:00+00:00")
+    world.publish()
+    assert world.run("open-log", "--go2", GO2) == 1 and "different signed authorization" in world.out
+
+
+def test_b4_a_wording_change_to_the_same_authorization_is_not_a_second_one(world):
+    world.run("init-safety")
+    text = world.go2_text()
+    world.publish(text=text)
+    world.publish(text=text.replace("# GO-2", "# GO-2 (signed)"))
+    assert world.run("open-log", "--go2", GO2) == 0, world.out
+
+
+def test_b4_history_that_is_not_complete_stops(world):
+    world.run("init-safety")
+    world.publish()
+    shallow = world.base / "shallow"
+    git(world.base, "clone", "-q", "--depth", "1", (world.base / "origin.git").as_uri(), str(shallow))
+    with pytest.raises(fp.Stop, match="full history"):
+        fp.read_go2(fp.Deps(root=shallow, console=world.d.console), GO2)
+
+
+class SteppingClock(FakeClock):
+    """Every look at either clock takes 50 ms once `on` is set."""
+    on = False
+
+    def mono(self):
+        if self.on:
+            self.steady += 0.05
+        self.last = super().mono()
+        return self.last
+
+    def now(self):
+        if self.on:
+            self.steady += 0.05
+        return super().now()
+
+
+def test_b5_the_age_is_judged_at_the_last_clock_reading_before_admission(world):
+    world.clock = SteppingClock()
+    rf = armed(world)
+    rf("GET", "/agents/status", None, {})
+    world.clock.on = True
+    reasons = rf.gate.admit("post", rf._admission_problems)
+    assert reasons == [] and rf.marks["T6"] == world.clock.last            # nothing looked later than T6
+
+
+def test_b5_slow_expiry_checks_cannot_carry_an_old_observation_past_the_limit(world):
+    world.clock = SteppingClock()
+    rf = armed(world)
+    rf("GET", "/agents/status", None, {})
+    rf.marks["T0"] = world.clock.mono()
+    rf.age_limit_ms = 60
+    world.clock.on = True                      # the wall reading and the T6 reading cost 100 ms together
+    assert "the eligibility observation is older than the accepted limit" in rf.gate.admit("post", rf._admission_problems)
+
+
+@pytest.mark.parametrize("name", ["verification_code", "challenge_text", "expires_at", "id", "title",
+                                  "verification_status"])
+def test_b6_an_essential_field_changed_by_redaction_withholds_the_answer(ready, name):
+    answer = pending()
+    target = answer.body["post"] if name in answer.body["post"] else answer.body["post"]["verification"]
+    target[name] = "12 plus 3 molt" + "dev_abcdef" if name == "challenge_text" else KEY
+    if name == "expires_at":
+        target[name] = "2099-01-01T00:00:00Z"     # here the fake key is the same text as the date
+        (ready.root / ".env").write_text("MOLTBOOK_API_KEY=2099-01-01T00:00:00Z\n")
+    ready.platform.routes[("POST", "/posts")] = answer
+    ready.live()
+    assert "POST /verify" not in ready.platform.paths
+    withheld = [e for e in ready.events("evidence") if e["type"] == "ANSWER_WITHHELD"]
+    assert withheld and KEY.encode() not in ready.every_byte()
+    assert "changed by credential redaction" in json.dumps(ready.result["assessment"])
+
+
+def test_b6_redaction_elsewhere_does_not_matter(ready):
+    answer = pending()
+    answer.body["debug"] = KEY
+    ready.platform.routes[("POST", "/posts")] = answer
+    assert ready.live() == 0 and ready.events("attempt")[-1]["saved_response_check"] == "consistent"
+
+
+@pytest.mark.parametrize("form", ["post", "verify"])
+def test_b6_publication_is_uncertain_if_redaction_changed_an_essential_field(ready, form):
+    if form == "post":
+        answer = trusted()
+        answer.body["post"]["id"] = KEY
+        ready.platform.routes[("POST", "/posts")] = answer
+    else:
+        ready.platform.routes[("POST", "/verify")] = verified(content_id=KEY)
+    ready.live()
+    outcome = ready.events("attempt")[-1]
+    assert outcome["saved_response_check"] == "uncertain"
+    assert "changed by credential redaction" in " ".join(outcome["mismatches"])
+
+
+def test_b7_lookup_searches_for_the_authorized_text_not_the_current_file(ready):
+    ready.live()
+    ready.set_payload({**PAYLOAD, "title": "Edited since"})
+    ready.platform.routes[("GET", "/posts")] = response(200, {"posts": [
+        {"id": "a", "title": "Edited since"}, {"id": "b", "title": PAYLOAD["title"]}]})
+    assert ready.run("lookup", "--action-id", ACTION) == 0
+    finding = ready.events("evidence")[-1]
+    assert finding["matches"] == ["b"] and finding["title_searched_for"] == PAYLOAD["title"]
+    assert finding["payload_hash"] == fp.canonical_payload_hash(PAYLOAD) and "approvals/" in finding["payload_source"]
+
+
+def test_b7_lookup_stops_if_the_authorized_text_cannot_be_established(ready):
+    ready.live()
+    for path in ready.paths.approvals.iterdir():
+        path.write_bytes(path.read_bytes() + b" ")
+    calls = len(ready.platform.calls)
+    ready.set_payload({**PAYLOAD, "title": "Edited since"})
+    assert ready.run("lookup", "--action-id", ACTION) == 1 and "cannot be established" in ready.out
+    assert len(ready.platform.calls) == calls
+
+
+def test_b7_an_unchanged_file_is_used_only_by_hash(ready):
+    ready.live()
+    shutil.rmtree(ready.paths.approvals)
+    ready.platform.routes[("GET", "/posts")] = response(200, {"posts": []})
+    assert ready.run("lookup", "--action-id", ACTION) == 0
+    assert "hash matches" in ready.events("evidence")[-1]["payload_source"]
+
+
+@pytest.mark.parametrize("before,expected", [(-1, False), (1, True)])
+def test_b7_expiry_is_judged_when_the_read_begins(ready, before, expected):
+    """The read starts one second before (or after) expiry and always ends well after it."""
+    expiry = ready.clock.now() + timedelta(seconds=100)
+    answer = pending()
+    answer.body["post"]["verification"]["expires_at"] = expiry.isoformat()
+    ready.platform.routes[("POST", "/posts")] = answer
+    ready.live()
+    ready.clock.advance((expiry - ready.clock.now()).total_seconds() + (before if before > 0 else before * 5))
+    ready.platform.routes[("GET", f"/posts/{POST_ID}")] = lambda: (ready.clock.advance(60), response(200, {}))[1]
+    ready.run("read-post", "--action-id", ACTION)
+    finding = ready.events("evidence")[-1]
+    assert finding["challenge_expired_before_the_read_began"] is expected
+    assert fp._time(finding["read_finished_at"]) > expiry
+
+
+def test_b8_every_gate_runs_at_its_signed_place_after_the_rider_review(ready):
+    """Conditions that were fine at the early checks fail at the gate itself."""
+    at = {"answer": None}
+
+    def during_rider():
+        at["answer"]()
+        return "CONFIRM"
+    cases = {
+        "Gate 2": lambda: ready.clock.advance(7200),
+        "not the text": lambda: ready.set_payload({**PAYLOAD, "title": "Changed"}),
+        "not clean": lambda: (ready.root / "stray").write_text("x"),
+        "API key in .env changed": lambda: (ready.root / ".env").write_text("MOLTBOOK_API_KEY=another-key-0123\n"),
+        "FROZEN": lambda: ready.paths.attempt(ACTION).write_text(json.dumps(
+            {"events": [{"event_type": "ATTEMPT_IN_PROGRESS"}]})),
+        "changed on origin": lambda: ready.publish(text=ready.go2_text().replace("# GO-2", "# GO-2 edited")),
+    }
+    for words, act in cases.items():
+        at["answer"] = act
+        assert ready.live(answers={"Confirm the rider": during_rider}) == 1
+        assert words in ready.out, (words, ready.out)
+        assert ready.platform.calls == [] and not ready.paths.evaluation(ACTION).exists()
+        ready.clock.wall = ready.clock.steady = 0
+        ready.set_payload(PAYLOAD)
+        (ready.root / "stray").unlink(missing_ok=True)
+        (ready.root / ".env").write_text(f"MOLTBOOK_API_KEY={KEY}\n")
+        ready.paths.attempt(ACTION).unlink(missing_ok=True)
+
+
+def test_b8_the_credential_is_confirmed_at_gate_3_for_every_entry(ready):
+    for _ in range(2):
+        assert ready.live(answers={"same credential": "yes"}) == 1
+        assert not ready.paths.evaluation(ACTION).exists()
+    assert ready.live() == 0
+    assert sum("same credential" in p for p in ready.d.console.prompts) == 1
+    entries = [e for e in ready.events("session") if e["type"] == "CREDENTIAL_CONFIRMATION"]
+    assert len(entries) == 1
+    everything = json.dumps(ready.events("session"))
+    assert KEY not in everything and hashlib.sha256(KEY.encode()).hexdigest() not in everything
+
+
+def test_b8_a_rerun_confirms_the_credential_too(ready):
+    uncertain(ready)
+    assert ready.rerun(answers={"same credential": "no"}) == 1
+    assert fp.inspect_history(ready.d, ACTION, False).status == "uncertain"
+    assert ready.rerun() == 0, ready.out
+
+
+def test_g2_the_windows_keyboard_reader_with_a_stand_in_for_msvcrt(monkeypatch):
+    """The logic of the Windows branch. A person still checks the real keyboard before pinning."""
+    typed = list("kill\r")
+
+    class FakeMsvcrt:
+        kbhit = staticmethod(lambda: bool(typed))
+        getwch = staticmethod(lambda: typed.pop(0))
+        putwch = staticmethod(lambda char: None)
+    monkeypatch.setitem(sys.modules, "msvcrt", FakeMsvcrt)
+    monkeypatch.setattr(fp, "ON_WINDOWS", True)
+    listener = fp.KillListener()
+    assert listener.poll(0.03) is True
+    typed[:] = ["\x03"]
+    with pytest.raises(KeyboardInterrupt):
+        fp.KillListener().poll(0.03)
