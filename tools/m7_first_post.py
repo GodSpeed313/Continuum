@@ -1633,13 +1633,28 @@ class KillRequest:
     """A plain flag. The Ctrl+C handler sets it, and a handler can interrupt itself, so there must be no
     lock in here: a threading.Event would let two quick presses wait on each other forever."""
 
-    __slots__ = ("made",)
+    __slots__ = ("made", "honored")
 
     def __init__(self) -> None:
         self.made = False
+        self.honored = False              # the switch was engaged because of it
 
     def set(self) -> None:
         self.made = True
+
+
+def honor_kill(d: Deps, pressed: KillRequest, gate: AdmissionGate, operator: str) -> None:
+    """The operator's own kill, applied even if the send has ended in the meantime (K1). It cannot recall
+    anything. If it cannot be applied, the request stays open and the session is not closed as usable."""
+    for _ in range(3):
+        if not pressed.made or pressed.honored:
+            return
+        try:
+            message = gate.kill(operator)
+            pressed.honored = True
+            d.say(message)
+        except BaseException:  # noqa: BLE001 - tried again; an open request is dealt with at the close
+            continue
 
 
 @contextmanager
@@ -1915,7 +1930,7 @@ class MarkingEligibilityGate(EligibilityGate):
 # ─────────────────────────────── The send ────────────────────────────────────
 
 def send_with_operator(d: Deps, transport: MoltbookHTTPTransport, envelope: ActionEnvelope, gate: AdmissionGate,
-                       operator: str, life: SendLifecycle | None = None,
+                       operator: str, life: SendLifecycle | None = None, pressed: KillRequest | None = None,
                        ) -> tuple[TransportResult | None, BaseException | None]:
     """C4-10a and C4-11 in one worker thread, while the operator can type KILL. It returns only after the
     worker itself has said that it ended, or can no longer begin."""
@@ -1934,12 +1949,14 @@ def send_with_operator(d: Deps, transport: MoltbookHTTPTransport, envelope: Acti
             life.end()
 
     thread = threading.Thread(target=worker, name="m7-first-post-send", daemon=False)
-    pressed = KillRequest()
+    pressed = pressed or KillRequest()
     with ctrl_c_as_request(pressed):
         try:
             _watch(d, thread, life, gate, operator, pressed, done)
         finally:
             life.settle()
+            honor_kill(d, pressed, gate, operator)
+    honor_kill(d, pressed, gate, operator)        # one that arrived as the handler was being put back
     return done.get("result"), done.get("error")
 
 
@@ -1952,7 +1969,7 @@ def _watch(d: Deps, thread: threading.Thread, life: SendLifecycle, gate: Admissi
     allow. Ctrl+C stays the operator's own way to kill, and is handled at every point in here."""
     listener: Any = None
     messages: list[str] = []
-    killed = keyboard_lost = False
+    keyboard_lost = False
     stage, begun = "start", False
     fault: BaseException | None = None
     while True:
@@ -1968,10 +1985,13 @@ def _watch(d: Deps, thread: threading.Thread, life: SendLifecycle, gate: Admissi
                     messages.append(f"WARNING: the keyboard cannot be read ({type(problem).__name__}). Press "
                                     "Ctrl+C to KILL. Waiting for the send to finish.")
                 life.wait(0.01)                   # a repeating failure must not spin
+                if failed_at == "kill" and life.over():
+                    return                        # honor_kill() deals with a kill that keeps failing
             stage = "kill"
-            if pressed.made and not killed:
-                messages.append(gate.kill(operator))
-                killed = True
+            if pressed.made and not pressed.honored:
+                message = gate.kill(operator)
+                pressed.honored = True
+                messages.append(message)
             stage = "start"
             if not begun:
                 begun = True
@@ -1980,10 +2000,14 @@ def _watch(d: Deps, thread: threading.Thread, life: SendLifecycle, gate: Admissi
             stage = "say"
             while messages:                       # taken off first: a broken screen must not repeat it
                 d.say(messages.pop(0))
-            if life.over():
-                return
             stage = "listen"
-            if killed or keyboard_lost:
+            if life.over():
+                # KILL may have been typed since the last look. What was typed is not thrown away.
+                if not pressed.honored and not keyboard_lost and listener is not None and listener.poll(0.02):
+                    pressed.set()
+                    continue
+                return
+            if pressed.honored or keyboard_lost:
                 life.wait(0.05)
             elif listener.poll(0.05):
                 pressed.set()
@@ -2513,6 +2537,8 @@ class Session:
     switch: RecordingKillSwitch
     session_id: str
     life: SendLifecycle | None = None     # the send, once there is one
+    gate: AdmissionGate | None = None     # set just before the attempt is marked
+    pressed: KillRequest = field(default_factory=KillRequest)
 
     def step(self, name: str, text: str) -> None:
         self.d.say(f"[{name}] {text}")
@@ -2553,6 +2579,8 @@ def open_session(d: Deps, args: argparse.Namespace, command: str):
                 d.say(f"WARNING: the STOP could not be saved in the session log ({failed}).")
             raise
         except BaseException as exc:
+            if isinstance(exc, KeyboardInterrupt) and session.gate is not None:
+                session.pressed.set()
             end.update(ended="error", error=summarize_error(exc, d.cleaner, command))
             raise
         finally:
@@ -2560,17 +2588,32 @@ def open_session(d: Deps, args: argparse.Namespace, command: str):
 
 
 def _close_session(s: Session, end: dict) -> None:
-    if s.life is not None:
-        s.life.settle()                  # before any closing record, and before the lock is released
-    try:
-        if s.switch.save_failed:
-            s.d.say("WARNING: the kill switch was engaged and that could not be saved. The next start is blocked.")
-        else:
-            s.kill.append({"type": "SESSION_CLOSED", "session_id": s.session_id,
-                           "final_state": "engaged" if s.switch.engaged else "disengaged"})
-        s.log.append({"at": s.d.stamp(), **end})
-    except (SaveFailed, RecordUnreadable) as exc:
-        s.d.say(f"WARNING: the session could not be closed in the records ({exc}). The next start may be blocked.")
+    with ctrl_c_as_request(s.pressed):
+        if s.life is not None:
+            s.life.settle()              # before any closing record, and before the lock is released
+        _honor_at_close(s)
+        try:
+            if s.pressed.made and not s.pressed.honored:
+                s.d.say("WARNING: KILL was asked for and could not be applied. The session is left open, so the "
+                        "next start is blocked.")
+            elif s.switch.save_failed:
+                s.d.say("WARNING: the kill switch was engaged and that could not be saved. The next start is "
+                        "blocked.")
+            else:
+                s.kill.append({"type": "SESSION_CLOSED", "session_id": s.session_id,
+                               "final_state": "engaged" if s.switch.engaged else "disengaged"})
+            s.log.append({"at": s.d.stamp(), **end})
+        except (SaveFailed, RecordUnreadable) as exc:
+            s.d.say(f"WARNING: the session could not be closed in the records ({exc}). The next start may be "
+                    "blocked.")
+    # One that arrived while the closing record was being written. It is saved after that record, which
+    # makes the kill-switch record contradictory, so the next start is blocked until it is cleared.
+    _honor_at_close(s)
+
+
+def _honor_at_close(s: Session) -> None:
+    if s.gate is not None:
+        honor_kill(s.d, s.pressed, s.gate, s.go2.operator)
 
 
 def _checkout(s: Session) -> str:
@@ -2790,29 +2833,31 @@ def _mark_and_send(s: Session, transport: MoltbookHTTPTransport, rf: RequestFunc
         raise Stop(f"C4-9: the attempt record could not be confirmed ({exc}). Nothing was sent.") from exc
 
     # From here GO-2 is FROZEN until the record shows otherwise.
-    result: TransportResult | None = None
-    error: BaseException | None = None
-    try:
-        s.step("C4-9", "The attempt is marked. GO-2 is FROZEN.")
-        saved = attempt.load()
-        if binding_problem(saved) or saved["events"][-1] != marker:
-            raise Stop("C4-10: the attempt record does not match what was written.")
-        s.step("C4-10", "The attempt record was read back and matches.")
-        gate = AdmissionGate(s.switch)
-        assert ELIGIBILITY_AGE_LIMIT_MS is not None
-        rf.arm(gate, attempt, envelope, go2_deadline, ELIGIBILITY_AGE_LIMIT_MS, s.session_id)
-        s.step("C4-10a", "Reading eligibility, then sending (C4-11). Type KILL and press Enter to stop.")
-        result, error = send_with_operator(d, transport, envelope, gate, go2.operator, rf.life)
-    except BaseException as exc:  # noqa: BLE001 - whatever happened, it is recorded below
-        error = exc
-    rf.life.settle()                 # a worker that never began is ruled out; one that did is waited for
-    message = record_outcome(d, rf, attempt, result, error)
-    try:
-        s.step("C4-12", "The outcome is recorded.")
-        s.step("C4-13", "Route printed below.")
-    except SaveFailed as exc:
-        d.say(f"WARNING: the session log could not be saved ({exc}).")
-    return message
+    # From here to the recorded outcome, Ctrl+C is the operator's kill, not a way to break off.
+    s.gate = gate = AdmissionGate(s.switch)
+    with ctrl_c_as_request(s.pressed):
+        result: TransportResult | None = None
+        error: BaseException | None = None
+        try:
+            s.step("C4-9", "The attempt is marked. GO-2 is FROZEN.")
+            saved = attempt.load()
+            if binding_problem(saved) or saved["events"][-1] != marker:
+                raise Stop("C4-10: the attempt record does not match what was written.")
+            s.step("C4-10", "The attempt record was read back and matches.")
+            assert ELIGIBILITY_AGE_LIMIT_MS is not None
+            rf.arm(gate, attempt, envelope, go2_deadline, ELIGIBILITY_AGE_LIMIT_MS, s.session_id)
+            s.step("C4-10a", "Reading eligibility, then sending (C4-11). Type KILL and press Enter to stop.")
+            result, error = send_with_operator(d, transport, envelope, gate, go2.operator, rf.life, s.pressed)
+        except BaseException as exc:  # noqa: BLE001 - whatever happened, it is recorded below
+            error = exc
+        rf.life.settle()                 # a worker that never began is ruled out; one that did is waited for
+        message = record_outcome(d, rf, attempt, result, error)
+        try:
+            s.step("C4-12", "The outcome is recorded.")
+            s.step("C4-13", "Route printed below.")
+        except SaveFailed as exc:
+            d.say(f"WARNING: the session log could not be saved ({exc}).")
+        return message
 
 
 def cmd_rerun(d: Deps, args: argparse.Namespace) -> None:

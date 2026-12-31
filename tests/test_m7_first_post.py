@@ -2827,3 +2827,152 @@ def test_b2r_later_read_only_commands_do_not_disturb_the_evidence(ready, case):
     ready.run("read-post", "--action-id", ACTION)
     check = fp.part_a_gaps if case[0] == "A" else fp.part_b_gaps
     assert check(ready.events("evidence"), ready.events("attempt"), ready.result["attempt"]) == []
+
+
+# ─────────── Regression tests for K1 (review of db129da): a manual kill is never lost ─
+
+def kill_state(w):
+    return fp.KillRecord(w.d).state()[0]
+
+
+def assert_killed_and_blocked(w):
+    kinds = [e["type"] for e in w.kill_events]
+    assert "ENGAGED" in kinds and kill_state(w) in ("engaged", "unknown"), kinds
+    assert not (kinds[-1] == "SESSION_CLOSED" and w.kill_events[-1]["final_state"] == "disengaged")
+    assert w.live() == 1 and "does not permit a start" in w.out
+
+
+def test_k1_ctrl_c_during_the_warning_is_kept_when_the_worker_ends_first(ready):
+    """The reviewer's case: SIGINT arrives inside the warning, and the worker ends before it returns."""
+    with_listener(ready, lambda: BrokenListener(ready, "POST /posts"))
+    release, real_say, real_admit = threading.Event(), FakeConsole.say, fp.AdmissionGate.admit
+    lives, real_init = [], fp.SendLifecycle.__init__
+    ready.monkeypatch.setattr(fp.SendLifecycle, "__init__", lambda self: (real_init(self), lives.append(self))[0])
+
+    def admit(self, which, reasons):
+        if which == "answer":
+            assert release.wait(10)
+        return real_admit(self, which, reasons)
+
+    def say(console, text=""):
+        if "keyboard cannot be read" in text and not release.is_set():
+            assert lives[-1].state == "running"
+            signal.raise_signal(signal.SIGINT)
+            release.set()
+            assert lives[-1].wait(10)              # the worker finishes while the warning is being shown
+        real_say(console, text)
+    ready.monkeypatch.setattr(fp.AdmissionGate, "admit", admit)
+    ready.monkeypatch.setattr(FakeConsole, "say", say)
+    ready.live()
+    assert "POST /verify" in ready.platform.paths                   # the kill came too late to stop it
+    facts = ready.result["facts"]
+    assert facts["answer_admitted"] and facts["answer_network_function_invoked"]     # and that is recorded
+    assert ready.events("attempt")[-1]["publication_status"] == "published"
+    assert "KILL is in effect" in ready.out and kill_state(ready) == "engaged"
+    assert [e["type"] for e in ready.kill_events[-3:]] == ["SESSION_OPEN", "ENGAGED", "SESSION_CLOSED"]
+    assert_killed_and_blocked(ready)
+
+
+def test_k1_kill_typed_as_the_send_ends_is_kept(ready):
+    """The last look at the keyboard finds nothing, then KILL is typed, then the send ends."""
+    lives, real_init = [], fp.SendLifecycle.__init__
+    ready.monkeypatch.setattr(fp.SendLifecycle, "__init__", lambda self: (real_init(self), lives.append(self))[0])
+
+    class TypedLate(FakeListener):
+        def poll(self, seconds):
+            if not lives[-1].over():
+                lives[-1].wait(5)
+                return False
+            return True
+    with_listener(ready, TypedLate)
+    ready.live()
+    assert "POST /verify" in ready.platform.paths and kill_state(ready) == "engaged"
+    assert_killed_and_blocked(ready)
+
+
+@pytest.mark.parametrize("when", ["result", "attempt", "route", "closing", "log end"])
+def test_k1_ctrl_c_while_the_outcome_is_recorded_or_the_session_closed_is_kept(ready, when):
+    hit = []
+
+    def press():
+        if not hit:
+            hit.append(1)
+            signal.raise_signal(signal.SIGINT)
+
+    def hook(path, data):
+        last = (json.loads(data).get("events") or [{}])[-1]
+        kind = last.get("type") or last.get("event_type")
+        if {"result": "SESSION_RESULT", "attempt": "OUTCOME", "closing": "SESSION_CLOSED",
+                "log end": "SESSION_END"}.get(when, "none") == kind:
+            press()
+    ready.on_save(hook)
+    if when == "route":
+        real = fp.route
+        ready.monkeypatch.setattr(fp, "route", lambda *a: (press(), real(*a))[1])
+    assert ready.live() == 0, ready.out
+    assert hit and ready.result["facts"]["worker_finished"]                # the outcome is still complete
+    assert ready.events("attempt")[-1]["publication_status"] == "published"
+    assert kill_state(ready) == ("unknown" if when in ("closing", "log end") else "engaged")
+    assert_killed_and_blocked(ready)
+
+
+def test_k1_a_real_interrupt_between_recording_and_closing_is_kept(ready):
+    real = fp._mark_and_send
+
+    def then_interrupted(*args):
+        real(*args)
+        raise KeyboardInterrupt
+    ready.monkeypatch.setattr(fp, "_mark_and_send", then_interrupted)
+    ready.live()
+    assert kill_state(ready) == "engaged"
+    assert_killed_and_blocked(ready)
+
+
+def test_k1_a_kill_that_cannot_be_applied_leaves_the_session_open(ready):
+    ready.monkeypatch.setattr(fp.AdmissionGate, "kill", lambda self, op: (_ for _ in ()).throw(OSError("x")))
+    ready.platform.routes[("POST", "/posts")] = lambda: (signal.raise_signal(signal.SIGINT), time.sleep(0.1), pending())[2]
+    ready.live()
+    assert ready.kill_events[-1]["type"] == "SESSION_OPEN" and kill_state(ready) == "unknown"
+    assert "could not be applied" in ready.out
+    assert ready.live() == 1 and "never closed" in ready.out
+
+
+def test_k1_a_kill_whose_record_cannot_be_saved_leaves_the_session_open(ready):
+    ready.on_save(lambda path, data: (_ for _ in ()).throw(OSError("x"))
+                  if path == ready.paths.kill and b"ENGAGED" in data else None)
+    ready.monkeypatch.setattr(fp, "route", lambda *a: (signal.raise_signal(signal.SIGINT), "x")[1])
+    ready.live()
+    assert ready.kill_events[-1]["type"] == "SESSION_OPEN" and kill_state(ready) == "unknown"
+
+
+def test_k1_one_press_engages_once_and_no_press_engages_nothing(ready):
+    ready.live()
+    assert [e["type"] for e in ready.kill_events[-2:]] == ["SESSION_OPEN", "SESSION_CLOSED"]
+    assert kill_state(ready) == "ok" and signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+def test_k1_ctrl_c_at_an_earlier_prompt_is_not_a_kill(ready):
+    """Before the attempt is marked, Ctrl+C only ends the command, as before."""
+    ready.live(answers={"exact text": lambda: (_ for _ in ()).throw(KeyboardInterrupt)})
+    assert kill_state(ready) == "ok" and ready.platform.calls == []
+
+
+def test_k1_ctrl_c_between_the_marker_and_the_send_sends_nothing(ready):
+    def hook(path, data):
+        if path == ready.paths.session(ACTION) and json.loads(data)["events"][-1].get("step") == "C4-10":
+            signal.raise_signal(signal.SIGINT)
+    ready.on_save(hook)
+    ready.live()
+    assert "POST /posts" not in ready.platform.paths and ready.kinds("attempt")[-1] == "FROZEN"
+    assert_killed_and_blocked(ready)
+
+
+def test_k1_the_send_itself_honors_a_request_its_watcher_never_saw(world, monkeypatch):
+    """Without relying on the session close, which is a second safeguard."""
+    def watch(d, thread, life, gate, operator, pressed, done):
+        thread.start()
+        assert life.wait(10)
+        signal.raise_signal(signal.SIGINT)
+    monkeypatch.setattr(fp, "_watch", watch)
+    acts, gate, (result, error) = simple_send(world, fp.SendLifecycle())
+    assert acts[-1] == "done" and result == "result" and error is None and gate.switch.engaged
