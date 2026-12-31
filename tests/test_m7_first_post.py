@@ -2090,7 +2090,13 @@ def test_b1_a_screen_that_fails_never_ends_the_wait(ready):
 
 
 def test_b1_a_worker_that_cannot_start_leaves_go2_frozen(ready):
-    ready.monkeypatch.setattr(threading.Thread, "start", lambda self: (_ for _ in ()).throw(RuntimeError("no threads")))
+    real = threading.Thread.start            # Git on Windows needs its own threads, so only the worker fails
+
+    def start(self):
+        if self.name == "m7-first-post-send":
+            raise RuntimeError("no threads")
+        real(self)
+    ready.monkeypatch.setattr(threading.Thread, "start", start)
     ready.live()
     assert ready.kinds("attempt")[-1] == "FROZEN" and ready.platform.calls == []
 
