@@ -2562,7 +2562,10 @@ def test_b1r_real_interrupts_at_any_moment_never_end_the_wait_early(world, trial
 
 
 def test_b1r_presses_that_interrupt_each_other_cannot_hang_the_wait():
-    """Ctrl+C handlers can nest. Run in its own process, so that a hang fails instead of hanging."""
+    """Ctrl+C handlers can nest. Run in its own process, so that a hang fails instead of hanging.
+
+    One thread presses on Windows: its C runtime briefly restores the default action, which ends the process,
+    each time a signal is raised, so presses from several threads at once would test that instead."""
     code = (
         "import sys, signal, threading, time; sys.path.insert(0, 'tools'); import m7_first_post as fp\n"
         "class T:\n"
@@ -2574,7 +2577,7 @@ def test_b1r_presses_that_interrupt_each_other_cannot_hang_the_wait():
         "signal.signal(signal.SIGINT, lambda *a: None)\n"
         "def storm():\n"
         "    while not life.over(): signal.raise_signal(signal.SIGINT)\n"
-        "for _ in range(3): threading.Thread(target=storm, daemon=True).start()\n"
+        f"for _ in range({1 if os.name == 'nt' else 3}): threading.Thread(target=storm, daemon=True).start()\n"
         "d = fp.Deps(listener=L())\n"
         "out = fp.send_with_operator(d, T(), None, fp.AdmissionGate(fp.KillSwitch()), 'op', life)\n"
         "assert out == ('result', None) and life.state == 'ended'; print('finished')\n")
