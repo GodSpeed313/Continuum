@@ -92,10 +92,10 @@ from pi_script.validator import PiValidator  # noqa: E402
 
 # ───────────────────────────── Fixed settings ────────────────────────────────
 
-# Spec §8: the operator accepts a number after save times are measured. Until then this stays
-# None, no configuration version exists, and every command that needs one stops. It cannot be
-# given on the command line.
-ELIGIBILITY_AGE_LIMIT_MS: int | None = None
+# Spec §8: accepted by the operator after save times were measured (Kevin Brown, 2026-12-31 11:54
+# EST: "I accept 5,000 ms as the eligibility freshness limit."). It is part of the configuration
+# version. It cannot be given on the command line. Without a number, every command that needs one stops.
+ELIGIBILITY_AGE_LIMIT_MS: int | None = 5_000
 
 ON_WINDOWS = os.name == "nt"
 

@@ -612,9 +612,9 @@ def test_without_an_accepted_age_limit_nothing_that_needs_one_runs(ready, monkey
     assert ready.platform.calls == []
 
 
-def test_the_shipped_script_has_no_age_limit_and_no_way_to_give_one():
+def test_the_shipped_script_has_the_accepted_age_limit_and_no_way_to_give_another():
     source = (ROOT / "tools" / "m7_first_post.py").read_text(encoding="utf-8")
-    assert "ELIGIBILITY_AGE_LIMIT_MS: int | None = None\n" in source
+    assert "ELIGIBILITY_AGE_LIMIT_MS: int | None = 5_000\n" in source
     assert "--limit" not in source and "--force" not in source and "--skip" not in source
 
 
