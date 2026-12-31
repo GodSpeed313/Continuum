@@ -340,15 +340,15 @@ ruling here (R4b).
 ## Operator disposition
 
 ```
-Status: DRAFT 2 — NOT SIGNED
+Status: SIGNED / LOCKED — accepted as written by Kevin Brown, 2026-12-30.
 
-Amended by (operator):
-Amended at:
+Amended by (operator): Kevin Brown
+Amended at: 2026-12-30 19:26 EST
 Disposition (select one):
-  [ ] Accepted as written.
+  [x] Accepted as written.
   [ ] Accepted with modification — operator states the modification.
   [ ] Rejected — operator states the reasoning.
-Statement:
+Statement: I have reviewed the amended live sequence (§3), the rerun procedure (§4), the restart rule (§5) and the qualifications to signed C4 and Amendment 1 (§6). I accept this amendment as the operative procedure for the first governed transmission, subject to its preconditions. This resolves Amendment 1's live-execution hold. It does not authorize code, a Dry Run or any transmission, or sign any GO-2. Those remain separate acts.
 ```
 
 Proposed statement, for the operator to use, change or replace:
