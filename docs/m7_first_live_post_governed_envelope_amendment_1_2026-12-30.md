@@ -232,15 +232,15 @@ See the §16 analysis, items E1–E5.
 ## Operator disposition
 
 ```
-Status: DRAFT 2 — NOT SIGNED
+Status: SIGNED / LOCKED — accepted as written by Kevin Brown, 2026-12-30.
 
-Amended by (operator):
-Amended at:
+Amended by (operator): Kevin Brown
+Amended at: 2026-12-30 19:19 EST
 Disposition (select one):
-  [ ] Accepted as written.
+  [x] Accepted as written.
   [ ] Accepted with modification — operator states the modification.
   [ ] Rejected — operator states the reasoning.
-Statement:
+Statement: I have reviewed the definition of a confirmed rejection (§3), the two discharge paths (§§4–5) and their limits (§6), the rule of one first-post authorization at a time (§7), pre-transmission retirement (§8) and the check against C4 and C5 (§9). I accept this amendment. This acceptance does not authorize code, a Dry Run or any transmission, sign any GO-2, accept the base document, or decide whether M7 has met its objective.
 ```
 
 Separate acts for the base document. Leaving either blank does not affect the disposition above:
