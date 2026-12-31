@@ -927,15 +927,15 @@ and test evidence, as Amendment 1 §1.2 requires.
 ---
 
 ```
-Status: DRAFT — NOT SIGNED
+Status: SIGNED / LOCKED — accepted as written by Kevin Brown, 2026-12-30 19:03 EST.
 
-Reviewed by (operator):
-Reviewed at:
+Reviewed by (operator): Kevin Brown
+Reviewed at: 2026-12-30 19:03 EST
 Disposition (select one):
-  [ ] Accepted as written.
+  [x] Accepted as written.
   [ ] Accepted with modification — operator states the modification.
   [ ] Rejected — operator states the reasoning.
-Statement:
+Statement: I accept §16 Amendment 2 as written. I accept the approval-provenance requirement (2.1) and the start-of-post persistence requirement (2.2), for the first governed post. This acceptance does not authorize implementation, tests, a Dry Run, any GO-2 or transmission, or make C4 Runbook Amendment 2 operative. Those remain separate acts.
 ```
 
 
