@@ -404,6 +404,7 @@ class Paths:
         self.state = root / "moltbook" / ".execution_state"
         self.payload = self.state / "payload.json"
         self.kill = self.state / "kill_switch.json"
+        self.kill_closing = self.state / "kill_switch.closing"
         self.kill_damaged = self.state / "kill_switch_damaged"
         self.cadence = self.state / "history" / "cadence.json"
         self.citation = self.state / "history" / "citation.json"
@@ -945,6 +946,8 @@ class KillRecord:
 
     def state(self) -> tuple[str, str]:
         """('ok' | 'engaged' | 'unknown' | 'missing', reason)"""
+        if self.d.paths.kill_closing.exists():
+            return "unknown", "a session had not finished closing"
         try:
             data = self.record.load()
         except RecordUnreadable as exc:
@@ -988,6 +991,19 @@ class KillRecord:
             raise Stop("There is no kill-switch record. Before any GO-2 has been signed, run init-safety. "
                        "After that, only clear-kill can proceed.")
         raise Stop(f"The kill switch does not permit a start ({state}): {reason}. Only clear-kill can clear it.")
+
+    def begin_closing(self, session_id: str) -> None:
+        """Blocks every later start, on disk, before the closing record is written. Whatever fails or is
+        asked for from here on, starts stay blocked until finish_closing()."""
+        save_bytes(self.d.paths.kill_closing, encode_json({"session_id": session_id, "at": self.d.stamp()}))
+
+    def finish_closing(self) -> bool:
+        """The last act of a session. False means that starts stay blocked."""
+        try:
+            self.d.paths.kill_closing.unlink()
+        except OSError:
+            return False
+        return True
 
     def append(self, *events: dict) -> None:
         base = len(self.record.events())
@@ -1633,14 +1649,19 @@ class KillRequest:
     """A plain flag. The Ctrl+C handler sets it, and a handler can interrupt itself, so there must be no
     lock in here: a threading.Event would let two quick presses wait on each other forever."""
 
-    __slots__ = ("made", "honored")
+    __slots__ = ("made", "honored", "closed", "late")
 
     def __init__(self) -> None:
         self.made = False
         self.honored = False              # the switch was engaged because of it
+        self.closed = False               # the session has ended; a press is no longer a request
+        self.late = False                 # one came after that
 
     def set(self) -> None:
-        self.made = True
+        if self.closed:
+            self.late = True
+        else:
+            self.made = True
 
 
 def honor_kill(d: Deps, pressed: KillRequest, gate: AdmissionGate, operator: str) -> None:
@@ -2462,6 +2483,8 @@ def cmd_clear_kill(d: Deps, args: argparse.Namespace) -> None:
         try:
             raw = path.read_bytes() if path.exists() else None
             leftover = tmp.read_bytes() if tmp.exists() else None
+            closing = d.paths.kill_closing
+            unfinished = closing.read_bytes() if closing.exists() else None
         except OSError as exc:
             raise Stop("The earlier record could not be read, so nothing was cleared.") from exc
         readable = None
@@ -2474,7 +2497,8 @@ def cmd_clear_kill(d: Deps, args: argparse.Namespace) -> None:
                     readable = None
             except ValueError:
                 readable = None
-        for data, what in ((raw if readable is None else None, "damaged record"), (leftover, "interrupted save")):
+        for data, what in ((raw if readable is None else None, "damaged record"), (leftover, "interrupted save"),
+                           (unfinished, "marker of a session that did not finish closing")):
             if data is None:
                 continue
             digest = hashlib.sha256(data).hexdigest()
@@ -2500,6 +2524,8 @@ def cmd_clear_kill(d: Deps, args: argparse.Namespace) -> None:
             save_bytes(path, encode_json({**header, "events": [*events, event]}))
         except SaveFailed as exc:
             raise Stop("The clearance could not be saved. Starts stay blocked.") from exc
+        if unfinished is not None and not kill.finish_closing():     # only after the clearance is saved
+            raise Stop("The marker of the unfinished close could not be removed. Starts stay blocked.")
         if kill.state()[0] != "ok":
             raise Stop("The clearance was saved but the record still does not permit a start.")
     d.say("Cleared. The earlier evidence is unchanged.")
@@ -2588,27 +2614,42 @@ def open_session(d: Deps, args: argparse.Namespace, command: str):
 
 
 def _close_session(s: Session, end: dict) -> None:
+    """Starts are blocked on disk before the closing record is written, and unblocked last. A kill asked
+    for at any point before that last act either is saved or leaves them blocked (K1)."""
+    closing = False
     with ctrl_c_as_request(s.pressed):
         if s.life is not None:
             s.life.settle()              # before any closing record, and before the lock is released
         _honor_at_close(s)
         try:
-            if s.pressed.made and not s.pressed.honored:
-                s.d.say("WARNING: KILL was asked for and could not be applied. The session is left open, so the "
-                        "next start is blocked.")
-            elif s.switch.save_failed:
-                s.d.say("WARNING: the kill switch was engaged and that could not be saved. The next start is "
-                        "blocked.")
-            else:
+            if not _kill_unsaved(s):     # otherwise the session stays open in the record, which blocks starts
+                s.kill.begin_closing(s.session_id)
                 s.kill.append({"type": "SESSION_CLOSED", "session_id": s.session_id,
                                "final_state": "engaged" if s.switch.engaged else "disengaged"})
+                closing = True
+        except (SaveFailed, RecordUnreadable) as exc:
+            s.d.say(f"WARNING: the session could not be closed in the kill-switch record ({exc}).")
+        try:
             s.log.append({"at": s.d.stamp(), **end})
         except (SaveFailed, RecordUnreadable) as exc:
-            s.d.say(f"WARNING: the session could not be closed in the records ({exc}). The next start may be "
-                    "blocked.")
-    # One that arrived while the closing record was being written. It is saved after that record, which
-    # makes the kill-switch record contradictory, so the next start is blocked until it is cleared.
-    _honor_at_close(s)
+            s.d.say(f"WARNING: the end of the session could not be saved in the session log ({exc}).")
+        # One that arrived since is saved after the closing record. That makes the record contradictory, so
+        # starts are blocked. If it cannot be saved, the closing marker is left in place and blocks them.
+        _honor_at_close(s)
+        s.pressed.closed = True          # every request accepted until now is settled by the next line
+        released = closing and not _kill_unsaved(s) and s.kill.finish_closing()
+    if _kill_unsaved(s):
+        failed = "saved" if s.switch.save_failed else "applied"
+        s.d.say(f"WARNING: KILL was asked for, and it could not be {failed}. The next start is blocked.")
+    elif not released:
+        s.d.say("WARNING: the session did not finish closing. The next start is blocked.")
+    if s.pressed.late:
+        s.d.say("Ctrl+C came after the session had closed. Nothing was running, and it did not engage the kill "
+                "switch.")
+
+
+def _kill_unsaved(s: Session) -> bool:
+    return s.switch.save_failed or (s.pressed.made and not s.pressed.honored)
 
 
 def _honor_at_close(s: Session) -> None:

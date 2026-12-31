@@ -36,6 +36,7 @@ fp = importlib.util.module_from_spec(_spec)
 sys.modules["m7_first_post"] = fp
 _spec.loader.exec_module(fp)
 
+REAL_WRITE = fp._write_and_replace
 KEY = "fake" + "-key-for-tests-0123456789"
 ACTION = "11111111-2222-3333-4444-555555555555"
 GO2 = "docs/m7_go2_decision_2027-01-02.md"
@@ -2976,3 +2977,99 @@ def test_k1_the_send_itself_honors_a_request_its_watcher_never_saw(world, monkey
     monkeypatch.setattr(fp, "_watch", watch)
     acts, gate, (result, error) = simple_send(world, fp.SendLifecycle())
     assert acts[-1] == "done" and result == "result" and error is None and gate.switch.engaged
+
+
+# ─────────── Regression tests for K1 at 13d5a3b: the kill's own save fails during closing ─
+
+def press_at(w, point, broken):
+    """Ctrl+C during the save named by `point`. After it, saves that match `broken` fail."""
+    pressed = []
+
+    def hook(path, data):
+        if pressed and broken(path, data):
+            raise OSError("disk")
+        last = (json.loads(data).get("events") or [{}])[-1].get("type") if path.suffix != ".bin" else None
+        if not pressed and (last == point or path.name == point):
+            pressed.append(1)
+            signal.raise_signal(signal.SIGINT)
+    w.on_save(hook)
+    return pressed
+
+
+POINTS = ["SESSION_RESULT", "kill_switch.closing", "SESSION_CLOSED", "SESSION_END"]
+
+
+@pytest.mark.parametrize("point", POINTS)
+@pytest.mark.parametrize("fails", ["the kill's own save", "every later save", "nothing"])
+def test_k1_a_kill_during_closing_blocks_the_next_start_even_if_its_save_fails(ready, point, fails):
+    broken = {"the kill's own save": lambda path, data: path == ready.paths.kill and b'"ENGAGED"' in data,
+              "every later save": lambda path, data: True, "nothing": lambda path, data: False}[fails]
+    with ready.monkeypatch.context():
+        pressed = press_at(ready, point, broken)
+        ready.live()
+    assert pressed and "KILL is in effect" in ready.out
+    assert ("could not be saved" in ready.out) or fails == "nothing"
+    calls, state = len(ready.platform.calls), kill_state(ready)
+    assert state != "ok"
+    ready.monkeypatch.setattr(fp, "_write_and_replace", REAL_WRITE)          # the disk works again
+    fresh = fp.Deps(root=ready.root)                                          # as a new process would see it
+    assert fp.KillRecord(fresh).state()[0] != "ok"
+    for argv in (("live", "--go2", GO2), ("rerun", "--go2", GO2)):
+        assert ready.run(*argv) == 1 and "does not permit a start" in ready.out
+    assert len(ready.platform.calls) == calls
+    assert ready.run("clear-kill") == 0, ready.out                            # and the operator can clear it
+    assert kill_state(ready) == "ok" and not ready.paths.kill_closing.exists()
+
+
+def test_k1_a_normal_close_leaves_no_marker(ready):
+    ready.live()
+    assert kill_state(ready) == "ok" and not ready.paths.kill_closing.exists()
+    assert "WARNING" not in ready.out
+
+
+@pytest.mark.parametrize("which", ["marker", "closing record", "removal"])
+def test_k1_a_close_that_does_not_finish_blocks_the_next_start(ready, which):
+    if which == "removal":
+        real = Path.unlink
+        ready.monkeypatch.setattr(Path, "unlink", lambda self, *a, **k: (_ for _ in ()).throw(PermissionError("x"))
+                                  if self.name == "kill_switch.closing" else real(self, *a, **k))
+    else:
+        ready.on_save(lambda path, data: (_ for _ in ()).throw(OSError("x")) if (
+            path.name == "kill_switch.closing" if which == "marker" else
+            path == ready.paths.kill and b"SESSION_CLOSED" in data) else None)
+    ready.live()
+    assert kill_state(ready) == "unknown" and "next start is blocked" in ready.out
+    assert ready.live() == 1 and "does not permit a start" in ready.out
+
+
+def test_k1_a_failed_log_entry_alone_does_not_block_the_next_start(ready):
+    ready.on_save(lambda path, data: (_ for _ in ()).throw(OSError("x"))
+                  if path == ready.paths.session(ACTION) and b"SESSION_END" in data else None)
+    ready.live()
+    assert kill_state(ready) == "ok" and "session log" in ready.out
+
+
+def test_k1_a_press_after_the_session_closed_claims_nothing(ready):
+    real = fp.KillRecord.finish_closing
+
+    def finish(self):
+        done = real(self)
+        signal.raise_signal(signal.SIGINT)
+        return done
+    ready.monkeypatch.setattr(fp.KillRecord, "finish_closing", finish)
+    ready.live()
+    assert "KILL is in effect" not in ready.out and "after the session had closed" in ready.out
+    assert kill_state(ready) == "ok"
+
+
+def test_k1_clearing_preserves_the_marker_and_keeps_starts_blocked_if_it_cannot_be_removed(ready):
+    ready.paths.kill_closing.write_bytes(b"marker")
+    assert ready.live() == 1 and "had not finished closing" in ready.out
+    real = Path.unlink
+    with ready.monkeypatch.context() as m:
+        m.setattr(Path, "unlink", lambda self, *a, **k: (_ for _ in ()).throw(PermissionError("x"))
+                  if self.name == "kill_switch.closing" else real(self, *a, **k))
+        assert ready.run("clear-kill") == 1 and "stay blocked" in ready.out
+    assert kill_state(ready) == "unknown"
+    assert ready.run("clear-kill") == 0 and kill_state(ready) == "ok"
+    assert b"marker" in [p.read_bytes() for p in ready.paths.kill_damaged.iterdir()]
