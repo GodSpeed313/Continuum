@@ -2561,6 +2561,27 @@ def test_b1r_real_interrupts_at_any_moment_never_end_the_wait_early(world, trial
     assert acts == ["read", "send", "done"] and result == "result" and error is None
 
 
+def test_b1r_presses_that_interrupt_each_other_cannot_hang_the_wait():
+    """Ctrl+C handlers can nest. Run in its own process, so that a hang fails instead of hanging."""
+    code = (
+        "import sys, signal, threading, time; sys.path.insert(0, 'tools'); import m7_first_post as fp\n"
+        "class T:\n"
+        "    def check_eligibility(self): time.sleep(1.5)\n"
+        "    def send(self, e): return 'result'\n"
+        "class L:\n"
+        "    def poll(self, s): raise KeyboardInterrupt\n"
+        "life = fp.SendLifecycle()\n"
+        "signal.signal(signal.SIGINT, lambda *a: None)\n"
+        "def storm():\n"
+        "    while not life.over(): signal.raise_signal(signal.SIGINT)\n"
+        "for _ in range(3): threading.Thread(target=storm, daemon=True).start()\n"
+        "d = fp.Deps(listener=L())\n"
+        "out = fp.send_with_operator(d, T(), None, fp.AdmissionGate(fp.KillSwitch()), 'op', life)\n"
+        "assert out == ('result', None) and life.state == 'ended'; print('finished')\n")
+    done = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=60)
+    assert "finished" in done.stdout, done.stderr
+
+
 def test_b1r_completion_comes_from_the_worker_not_from_the_thread_object(world, monkeypatch):
     """A thread object that wrongly reports itself finished changes nothing."""
     monkeypatch.setattr(threading.Thread, "is_alive", lambda self: False)

@@ -1629,8 +1629,21 @@ class SendLifecycle:
                 continue
 
 
+class KillRequest:
+    """A plain flag. The Ctrl+C handler sets it, and a handler can interrupt itself, so there must be no
+    lock in here: a threading.Event would let two quick presses wait on each other forever."""
+
+    __slots__ = ("made",)
+
+    def __init__(self) -> None:
+        self.made = False
+
+    def set(self) -> None:
+        self.made = True
+
+
 @contextmanager
-def ctrl_c_as_request(pressed: threading.Event):
+def ctrl_c_as_request(pressed: KillRequest):
     """While a send is under way, Ctrl+C only sets a flag. It cannot raise KeyboardInterrupt in the
     middle of the code that is waiting for the worker. It remains the operator's own command."""
     if threading.current_thread() is not threading.main_thread():
@@ -1921,7 +1934,7 @@ def send_with_operator(d: Deps, transport: MoltbookHTTPTransport, envelope: Acti
             life.end()
 
     thread = threading.Thread(target=worker, name="m7-first-post-send", daemon=False)
-    pressed = threading.Event()
+    pressed = KillRequest()
     with ctrl_c_as_request(pressed):
         try:
             _watch(d, thread, life, gate, operator, pressed, done)
@@ -1931,7 +1944,7 @@ def send_with_operator(d: Deps, transport: MoltbookHTTPTransport, envelope: Acti
 
 
 def _watch(d: Deps, thread: threading.Thread, life: SendLifecycle, gate: AdmissionGate, operator: str,
-           pressed: threading.Event, done: dict) -> None:
+           pressed: KillRequest, done: dict) -> None:
     """The main thread's side. The handler at the end only sets plain variables and reports nothing, so a
     second failure cannot happen inside it. Whatever is to be said or done waits for the next pass.
 
@@ -1956,7 +1969,7 @@ def _watch(d: Deps, thread: threading.Thread, life: SendLifecycle, gate: Admissi
                                     "Ctrl+C to KILL. Waiting for the send to finish.")
                 life.wait(0.01)                   # a repeating failure must not spin
             stage = "kill"
-            if pressed.is_set() and not killed:
+            if pressed.made and not killed:
                 messages.append(gate.kill(operator))
                 killed = True
             stage = "start"
