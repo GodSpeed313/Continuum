@@ -246,12 +246,17 @@ Statement: I have reviewed the definition of a confirmed rejection (§3), the tw
 Separate acts for the base document. Leaving either blank does not affect the disposition above:
 
 ```
-Base document read in full at commit:
-  [ ] Fresh reading attestation (to be recorded in checklist §A3 row 1)
-  [ ] I accept docs/m7_first_live_post_governed_envelope.md as governing, as amended here.
-By (operator):
-At:
+Base document read in full at commit: d3bc1d9bcb3b896c29ef58bbb635cfb3405fb77b
+  [x] Fresh reading attestation (to be recorded in checklist §A3 row 1)
+  [x] I accept docs/m7_first_live_post_governed_envelope.md as governing, as amended here.
+By (operator): Kevin Brown
+At: 2026-12-31 14:26 EST (acceptance); 2026-12-31 14:27 EST (reading, and instruction to record both)
+Operator's words, acceptance: "I accept it all, with the explicit understanding that published external effects are not guaranteed reversible."
+Operator's words, reading: "I read the envelope document and Envelope Amendments 1 and 2 in full, as they stand at main d3bc1d9. Record my reading and my acceptance, and open the pull request for me to merge. This does not authorize a Dry Run, any GO-2 or transmission."
 ```
+
+The acceptance was given for the envelope document together with this amendment and Envelope Amendment 2, all three as they stood at that
+commit. The acceptance carries the operator's stated understanding on reversibility.
 
 Proposed statement for the amendment, for the operator to use, change or replace:
 

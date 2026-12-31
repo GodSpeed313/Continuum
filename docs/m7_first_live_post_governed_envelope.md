@@ -1,6 +1,6 @@
 # M7 — First Live Post: Governed Action Envelope
 
-**Status: DRAFT — pending operator review and sign-off.** This is not a transport specification
+**Status: ACCEPTED as governing, as amended by Envelope Amendments 1 and 2 — Kevin Brown, 2026-12-31 14:26 EST; record and stated understanding on reversibility in Amendment 1, "Separate acts for the base document". This status is the only change since the text read at `d3bc1d9`.** This is not a transport specification
 and does not amend `docs/m7_moltbook_transport_boundary_and_deployment_spec.md` (LOCKED
 2026-07-20) or any of its Implementation Notes (A–F). It does not redefine `ActionEnvelope` (§4
 of that spec, implemented as `moltbook.transport.ActionEnvelope`). It adds a first-instance-only
