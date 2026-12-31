@@ -17,6 +17,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -1639,6 +1640,7 @@ def armed(w):
     rf = fp.RequestFunction(d, "live", evidence)
     rf.arm(fp.AdmissionGate(fp.KillSwitch()), attempt, envelope,
            fp.Deadline(d.clock, d.clock.now() + timedelta(hours=1)), LIMIT_MS, "session")
+    rf.life.begin()
     return rf
 
 
@@ -2053,27 +2055,21 @@ def test_b1_a_failed_keyboard_never_ends_the_wait(ready, at, then):
 
 
 def test_b1_ctrl_c_still_kills_after_the_keyboard_is_lost(ready):
-    class LostThenInterrupted(FakeListener):
-        def poll(self, seconds):
-            raise OSError("gone")
-    with_listener(ready, LostThenInterrupted)
-    real, sent = threading.Thread.join, []
-
-    def join(self, timeout=None):
-        if self.name == "m7-first-post-send" and timeout and not sent:
-            sent.append(1)
-            raise KeyboardInterrupt
-        return real(self, timeout)
-    ready.monkeypatch.setattr(threading.Thread, "join", join)
+    """A real SIGINT, delivered while the main thread is really waiting."""
+    with_listener(ready, lambda: BrokenListener(ready, "GET /agents/status"))
 
     def slow():
         end = time.time() + 5
+        while "keyboard cannot be read" not in ready.d.console.text and time.time() < end:
+            time.sleep(0.002)
+        signal.raise_signal(signal.SIGINT)
         while not ready.gates[-1].switch.engaged and time.time() < end:
             time.sleep(0.002)
         return claimed()
     ready.platform.routes[("GET", "/agents/status")] = slow
     ready.live()
     assert "KILL is in effect" in ready.out and "POST /posts" not in ready.platform.paths
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
 
 
 def test_b1_a_screen_that_fails_never_ends_the_wait(ready):
@@ -2421,3 +2417,389 @@ def test_g2_the_windows_keyboard_reader_with_a_stand_in_for_msvcrt(monkeypatch):
     typed[:] = ["\x03"]
     with pytest.raises(KeyboardInterrupt):
         fp.KillListener().poll(0.03)
+
+
+# ─────────── Regression tests for the re-review of 6334278 (B1-R, B2-R) ────────
+
+def watch_ending(w):
+    """Records whether the send could still act each time a record claims, or implies, that it ended."""
+    seen, lives = [], []
+    real = fp.SendLifecycle.__init__
+
+    def init(self):
+        real(self)
+        lives.append(self)
+    w.monkeypatch.setattr(fp.SendLifecycle, "__init__", init)
+
+    def check(path, data):
+        name = path.name
+        last = json.loads(data)["events"][-1] if b'"events"' in data else {}
+        kind = last.get("type") or last.get("event_type")
+        if kind in ("SESSION_RESULT", "SESSION_CLOSED", "SESSION_END", "OUTCOME", "FROZEN") or "facts" in last:
+            seen.append((name, kind, all(life.over() for life in lives)))
+    return seen, lives, check
+
+
+class InterruptedWarning:
+    """The reviewer's first counterexample: the keyboard fails, then Ctrl+C lands in the warning."""
+
+    def __init__(self, w, how):
+        self.hits = 0
+        real = FakeConsole.say
+
+        def say(console, text=""):
+            if "keyboard cannot be read" in text and not self.hits:
+                self.hits += 1
+                if how == "raised":
+                    raise KeyboardInterrupt
+                signal.raise_signal(signal.SIGINT)
+            real(console, text)
+        w.monkeypatch.setattr(FakeConsole, "say", say)
+
+
+def hold_before_the_answer(w, until):
+    """Holds the worker immediately before verification admission."""
+    real = fp.AdmissionGate.admit
+
+    def admit(self, which, reasons):
+        if which == "answer":
+            end = time.time() + 5
+            while not until(self) and time.time() < end:
+                time.sleep(0.002)
+            time.sleep(0.1)
+        return real(self, which, reasons)
+    w.monkeypatch.setattr(fp.AdmissionGate, "admit", admit)
+
+
+@pytest.mark.parametrize("how", ["raised", "signal"])
+@pytest.mark.parametrize("late_save_fails", [False, True])
+def test_b1r_an_interruption_inside_the_warning_cannot_end_the_wait(ready, how, late_save_fails):
+    with_listener(ready, lambda: BrokenListener(ready, "POST /posts"))
+    warning = InterruptedWarning(ready, how)
+    hold_before_the_answer(ready, lambda gate: gate.switch.engaged)
+    seen, _, check = watch_ending(ready)
+
+    def hook(path, data):
+        check(path, data)
+        if late_save_fails and path == ready.paths.evidence(ACTION) and b"ANSWER_" in data \
+                and b"SESSION_RESULT" not in data:
+            raise OSError("disk")
+    ready.on_save(hook)
+    ready.live()
+    assert warning.hits == 1 and seen and all(over for _, _, over in seen), seen
+    assert "KILL is in effect" in ready.out and "POST /verify" not in ready.platform.paths
+    facts = ready.result["facts"]
+    assert facts["answer_admitted"] is False and facts["worker_finished"] is True
+    gaps = fp.part_b_gaps(ready.events("evidence"), ready.events("attempt"), ready.result["attempt"])
+    assert bool(gaps) is late_save_fails
+    assert ("Part B covers it" in ready.out) is not late_save_fails
+
+
+def test_b1r_a_late_answer_is_in_the_record_and_a_late_save_failure_too(ready):
+    """The second counterexample, with the answer going out: no clean Part B result can survive."""
+    with_listener(ready, lambda: BrokenListener(ready, "POST /posts"))
+    ready.platform.routes[("POST", "/verify")] = lambda: (time.sleep(0.3), verified())[1]
+    seen, _, check = watch_ending(ready)
+
+    def hook(path, data):
+        check(path, data)
+        if path == ready.paths.evidence(ACTION) and b"ANSWER_RESPONSE" in data and b"SESSION_RESULT" not in data:
+            raise OSError("disk")
+    ready.on_save(hook)
+    ready.live()
+    assert all(over for _, _, over in seen)
+    result = ready.result
+    assert result["facts"]["answer_admitted"] and result["facts"]["answer_network_function_invoked"]
+    assert any("ANSWER_RESPONSE" in x for x in result["unsaved"])
+    assert fp.part_b_gaps(ready.events("evidence"), ready.events("attempt"), result["attempt"])
+    assert "Part B covers it" not in ready.out
+
+
+def simple_send(w, life, seconds=0.05, listener=None):
+    """send_with_operator() around a stand-in transport."""
+    acts = []
+
+    class Transport:
+        def check_eligibility(self):
+            acts.append("read")
+            time.sleep(seconds)
+
+        def send(self, envelope):
+            acts.append("send")
+            time.sleep(seconds)
+            acts.append("done")
+            return "result"
+    w.d.listener = listener or FakeListener()
+    gate = fp.AdmissionGate(fp.KillSwitch())
+    return acts, gate, fp.send_with_operator(w.d, Transport(), None, gate, "op", life)
+
+
+@pytest.mark.parametrize("trial", range(12))
+def test_b1r_real_interrupts_at_any_moment_never_end_the_wait_early(world, trial):
+    """A storm of real SIGINTs through start, waiting, kill processing and reporting."""
+    life, stop = fp.SendLifecycle(), threading.Event()
+    rng = random.Random(trial)
+
+    def storm():
+        while not life.over() and not stop.is_set():
+            signal.raise_signal(signal.SIGINT)
+            time.sleep(rng.random() * 0.002)
+    previous = signal.signal(signal.SIGINT, lambda *a: None)      # the moments before and after the send
+    sender = threading.Thread(target=storm)
+    try:
+        sender.start()
+        listener = FakeListener() if trial % 2 else BrokenListener(world, None)
+        if not trial % 2:
+            listener.poll = lambda seconds: (_ for _ in ()).throw(OSError("gone"))
+        acts, gate, (result, error) = simple_send(world, life, listener=listener)
+        ended_when_it_returned = life.state in ("ended", "abandoned")
+    finally:
+        stop.set()
+        sender.join()
+        signal.signal(signal.SIGINT, previous)
+    assert ended_when_it_returned and gate.switch.engaged
+    assert acts == ["read", "send", "done"] and result == "result" and error is None
+
+
+def test_b1r_completion_comes_from_the_worker_not_from_the_thread_object(world, monkeypatch):
+    """A thread object that wrongly reports itself finished changes nothing."""
+    monkeypatch.setattr(threading.Thread, "is_alive", lambda self: False)
+    monkeypatch.setattr(threading.Thread, "join", lambda self, timeout=None: None)
+    life = fp.SendLifecycle()
+    acts, _, (result, _) = simple_send(world, life, seconds=0.1)
+    assert acts[-1] == "done" and result == "result" and life.state == "ended"
+
+
+def test_b1r_a_worker_ruled_out_at_the_start_can_never_act(world, monkeypatch):
+    """start() fails, and the thread then runs after all."""
+    kept, real = [], threading.Thread.start
+
+    def start(self):
+        if self.name == "m7-first-post-send":
+            kept.append(self)
+            raise RuntimeError("cannot start")
+        real(self)
+    monkeypatch.setattr(threading.Thread, "start", start)
+    life = fp.SendLifecycle()
+    acts, _, (result, error) = simple_send(world, life)
+    assert life.state == "abandoned" and result is None and isinstance(error, RuntimeError)
+    real(kept[0])
+    kept[0].join(5)
+    assert acts == [] and life.state == "abandoned"
+
+
+def test_b1r_a_start_that_fails_after_the_worker_began_is_waited_for(world, monkeypatch):
+    real = threading.Thread.start
+
+    def start(self):
+        real(self)
+        if self.name == "m7-first-post-send":
+            time.sleep(0.03)
+            raise RuntimeError("too late")
+    monkeypatch.setattr(threading.Thread, "start", start)
+    life = fp.SendLifecycle()
+    acts, _, (result, error) = simple_send(world, life, seconds=0.1)
+    assert acts[-1] == "done" and result == "result" and error is None and life.state == "ended"
+
+
+def test_b1r_kill_processing_that_fails_is_tried_again_and_the_wait_goes_on(world, monkeypatch):
+    tries, real = [], fp.AdmissionGate.kill
+
+    def kill(self, operator):
+        tries.append(1)
+        if len(tries) < 3:
+            raise (KeyboardInterrupt if len(tries) == 1 else OSError)("x")
+        return real(self, operator)
+    monkeypatch.setattr(fp.AdmissionGate, "kill", kill)
+    listener = FakeListener()
+    listener.kill = True
+    life = fp.SendLifecycle()
+    acts, gate, _ = simple_send(world, life, seconds=0.2, listener=listener)
+    assert len(tries) == 3 and gate.switch.engaged and acts[-1] == "done"
+
+
+def test_b1r_a_broken_screen_does_not_cost_the_keyboard(world, monkeypatch):
+    monkeypatch.setattr(FakeConsole, "say", lambda self, text="": (_ for _ in ()).throw(OSError("screen")))
+    listener = FakeListener()
+    life = fp.SendLifecycle()
+    timer = threading.Timer(0.05, lambda: setattr(listener, "kill", True))
+    timer.start()
+    _, gate, _ = simple_send(world, life, seconds=0.15, listener=listener)
+    assert gate.switch.engaged
+
+
+def test_b1r_nothing_can_be_called_once_the_end_is_recorded(world):
+    rf = armed(world)
+    rf("GET", "/agents/status", None, {})
+    rf.life.end()
+    calls = len(world.platform.calls)
+    for call in (("POST", "/posts", PAYLOAD), ("POST", "/verify", {"verification_code": CODE, "answer": "1"})):
+        with pytest.raises(fp.CallRefused):
+            rf(*call, {})
+    assert len(world.platform.calls) == calls
+
+
+def test_b1r_the_session_is_not_closed_or_unlocked_while_a_send_can_act(ready):
+    """Even if the waiting function itself were to fail outright."""
+    real, seen = fp._watch, []
+
+    def broken(*args):
+        args[1].start()
+        while args[2].state == "waiting":
+            time.sleep(0.001)
+        raise KeyboardInterrupt
+    ready.monkeypatch.setattr(fp, "_watch", broken)
+    assert real is not broken
+    recorded, _, check = watch_ending(ready)
+    ready.on_save(check)
+
+    def slow():
+        time.sleep(0.2)
+        try:
+            with fp.exclusive(ready.paths.lock):
+                seen.append("free")
+        except fp.Stop:
+            seen.append("held")
+        return pending()
+    ready.platform.routes[("POST", "/posts")] = slow
+    ready.live()
+    assert seen == ["held"] and recorded and all(over for _, _, over in recorded)
+    assert ready.result["facts"]["answer_network_function_invoked"] is True
+
+
+def honest(w, case):
+    """Genuine records from a run that really ended in each way."""
+    if case == "A: admission refused":
+        w.on_start_save(lambda: w.clock.advance(301))
+    elif case == "A: start not saved":
+        failed = []
+        w.on_start_save(lambda: None if failed else (failed.append(1), (_ for _ in ()).throw(OSError("x")))[1])
+    elif case == "B: killed":
+        w.platform.routes[("POST", "/posts")] = lambda: (w.gates[-1].kill("op"), pending())[1]
+    else:
+        w.platform.routes[("POST", "/posts")] = unreadable_captcha
+    w.live()
+    check = fp.part_a_gaps if case[0] == "A" else fp.part_b_gaps
+    return check, w.events("evidence"), w.events("attempt"), w.result["attempt"]
+
+
+CASES = ["A: admission refused", "A: start not saved", "B: killed", "B: captcha unreadable"]
+
+
+def named(events, kind):
+    return next(e for e in events if (e.get("type") or e.get("event_type")) == kind)
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_b2r_genuine_records_pass_and_support_only_their_own_part(ready, case):
+    check, events, attempt, identity = honest(ready, case)
+    assert check(events, attempt, identity) == []
+    other = fp.part_b_gaps if check is fp.part_a_gaps else fp.part_a_gaps
+    assert other(events, attempt, identity)
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_b2r_every_missing_event_and_every_changed_fact_is_noticed(ready, case):
+    check, events, attempt, identity = honest(ready, case)
+
+    def gaps(change):
+        es, at = copy.deepcopy(events), copy.deepcopy(attempt)
+        change(es, at)
+        return check(es, at, identity)
+
+    accepted = []
+    for i, event in enumerate(events):
+        if not gaps(lambda es, at: es.pop(i)):
+            accepted.append(f"evidence without {event['type']}")
+        if not gaps(lambda es, at: es.append(copy.deepcopy(es[i]))):
+            accepted.append(f"evidence with {event['type']} twice")
+        if not gaps(lambda es, at: es[i].pop("attempt")):
+            accepted.append(f"{event['type']} with no attempt")
+    for i, event in enumerate(attempt):
+        if not gaps(lambda es, at: at.pop(i)):
+            accepted.append(f"attempt record without event {i}, {event['event_type']}")
+    values = [True, False, None, "x", 0, 1]
+    result = len(events) - 1
+    for name, value in events[result]["facts"].items():
+        if name == "basis":
+            continue
+        for new in [v for v in values if v is not value]:
+            if not gaps(lambda es, at: es[result]["facts"].__setitem__(name, new)):
+                accepted.append(f"result {name}={new!r}")
+            if not gaps(lambda es, at: at[-1]["facts"].__setitem__(name, new)) and new != value:
+                accepted.append(f"attempt {name}={new!r}")
+        if not gaps(lambda es, at: es[result]["facts"].pop(name)):
+            accepted.append(f"result without {name}")
+        if not gaps(lambda es, at: (es[result]["facts"].pop(name), at[-1]["facts"].pop(name))) and value is not None:
+            accepted.append(f"both without {name}")
+    for name in ("unsaved", "captcha_attempt_records", "error"):
+        if not gaps(lambda es, at: es[result].pop(name)):
+            accepted.append(f"result without {name}")
+    for name in ("facts", "attempt", "error", "transmission_attempt_at"):
+        if not gaps(lambda es, at: at[-1].pop(name)):
+            accepted.append(f"last attempt event without {name}")
+    assert accepted == []
+
+
+@pytest.mark.parametrize("name,case,change", [
+    ("the refusal says invoked", "A: admission refused",
+     lambda es, at: named(es, "ADMISSION_REFUSED").update(network_function_invoked=True)),
+    ("the failed save says invoked", "A: start not saved",
+     lambda es, at: named(es, "START_SAVE_FAILED").update(network_function_invoked=True)),
+    ("the attempt record contradicts the result", "A: admission refused",
+     lambda es, at: at[-1]["facts"].update(post_network_function_invoked=True)),
+    ("the saved body is removed", "B: killed", lambda es, at: named(es, "POST_RESPONSE")["response"].pop("body")),
+    ("the saved body is emptied", "B: killed", lambda es, at: named(es, "POST_RESPONSE")["response"].update(body={})),
+    ("the saved response is removed", "B: captcha unreadable", lambda es, at: named(es, "POST_RESPONSE").pop("response")),
+    ("the attempt record says admitted", "B: killed", lambda es, at: at[-1]["facts"].update(answer_admitted=True)),
+    ("both say admitted", "B: killed", lambda es, at: (at[-1]["facts"].update(answer_admitted=True),
+                                                      es[-1]["facts"].update(answer_admitted=True))),
+    ("the withheld event says admitted", "B: killed",
+     lambda es, at: named(es, "ANSWER_WITHHELD").update(answer_admitted=True)),
+    ("the withheld event has no reason", "B: killed", lambda es, at: named(es, "ANSWER_WITHHELD").pop("reason")),
+    ("the refusal has no reasons", "A: admission refused",
+     lambda es, at: named(es, "ADMISSION_REFUSED").update(reasons=[])),
+    ("a verification attempt record exists", "B: killed",
+     lambda es, at: es[-1].update(captcha_attempt_records=[{"outcome": "ambiguous"}])),
+    ("another title was sent", "B: killed", lambda es, at: named(es, "POST_RESPONSE").update(title_sent="Other")),
+    ("the saved post is verified", "B: killed",
+     lambda es, at: named(es, "POST_RESPONSE")["response"]["body"]["post"].update(verification_status="verified")),
+    ("the assessment has another code", "B: killed", lambda es, at: es[-1]["assessment"].update(code="other")),
+    ("the first crossing says invoked", "A: admission refused", lambda es, at: at[1].update(network_function_invoked=True)),
+    ("a nested statement says admitted", "B: killed", lambda es, at: at[0].update(note={"x": [{"answer_admitted": True}]})),
+    ("an earlier attempt reached the post", "A: admission refused",
+     lambda es, at: es.insert(0, {"type": "SESSION_RESULT", "attempt": {"session_id": "z"}, "facts": {"post_admitted": True}})),
+    ("an unknown event", "B: killed", lambda es, at: es.insert(0, {"type": "ODD"})),
+    ("a status was recorded", "B: killed", lambda es, at: at[-1].update(publication_status="published")),
+    ("an outcome was recorded", "B: killed", lambda es, at: at.append({"event_type": "OUTCOME"})),
+    ("the error came from elsewhere", "B: captcha unreadable",
+     lambda es, at: [x["error"]["chain"][0].update(frames=[]) for x in (es[-1], at[-1])]),
+    ("the error is only a type", "A: admission refused",
+     lambda es, at: [x.update(error={"kind": "error type only", "type": "AdmissionRefused"}) for x in (es[-1], at[-1])]),
+    ("something follows the result", "B: killed", lambda es, at: es.append(copy.deepcopy(es[0]))),
+    ("the refusal does not say whether it was invoked", "A: admission refused",
+     lambda es, at: named(es, "ADMISSION_REFUSED").pop("network_function_invoked")),
+    ("the refusal does not say whether it was admitted", "A: start not saved",
+     lambda es, at: named(es, "START_SAVE_FAILED").pop("post_admitted")),
+    ("the withheld event does not say whether one was admitted", "B: killed",
+     lambda es, at: named(es, "ANSWER_WITHHELD").pop("answer_admitted")),
+    ("another attempt follows the result", "B: killed", lambda es, at: es.append(
+        {"type": "ELIGIBILITY_RESPONSE", "attempt": {"session_id": "z"}})),
+    ("a record is not in its form", "B: killed", lambda es, at: es.insert(0, {})),
+])
+def test_b2r_contradictory_or_incomplete_records_are_refused(ready, name, case, change):
+    check, events, attempt, identity = honest(ready, case)
+    assert check(events, attempt, identity) == []
+    change(events, attempt)
+    assert check(events, attempt, identity), name
+
+
+@pytest.mark.parametrize("case", ["B: killed", "A: admission refused"])
+def test_b2r_later_read_only_commands_do_not_disturb_the_evidence(ready, case):
+    honest(ready, case)
+    ready.platform.routes[("GET", "/posts")] = response(200, {"posts": [], "answer_admitted": True})
+    ready.platform.routes[("GET", f"/posts/{POST_ID}")] = response(200, {"network_function_invoked": True})
+    ready.run("lookup", "--action-id", ACTION)
+    ready.run("read-post", "--action-id", ACTION)
+    check = fp.part_a_gaps if case[0] == "A" else fp.part_b_gaps
+    assert check(ready.events("evidence"), ready.events("attempt"), ready.result["attempt"]) == []

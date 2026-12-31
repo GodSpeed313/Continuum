@@ -33,6 +33,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1574,6 +1575,74 @@ def undecodable_record(exc: BaseException) -> dict:
     return found
 
 
+class SendLifecycle:
+    """Whether the send can still act. Only the worker says that it has begun or ended. Neither a thread
+    object's idea of being alive nor the return of a waiting function is taken as proof (B1-R).
+
+        waiting -> running -> ended        written by the worker
+        waiting -> abandoned               written by the main thread; the worker then never acts
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._state = "waiting"
+        self._over = threading.Event()
+
+    @property
+    def state(self) -> str:
+        return self._state
+
+    def begin(self) -> bool:
+        """The worker's first act. False means that it was abandoned and must do nothing."""
+        with self._lock:
+            if self._state != "waiting":
+                return False
+            self._state = "running"
+            return True
+
+    def end(self) -> None:
+        """The worker's last act."""
+        with self._lock:
+            self._state = "ended"
+            self._over.set()
+
+    def abandon(self) -> None:
+        """Rules out a worker that has not begun. It has no effect on one that has."""
+        with self._lock:
+            if self._state == "waiting":
+                self._state = "abandoned"
+                self._over.set()
+
+    def over(self) -> bool:
+        return self._over.is_set()
+
+    def wait(self, seconds: float) -> bool:
+        return self._over.wait(seconds)
+
+    def settle(self) -> None:
+        """Returns only when nothing more can happen, whatever interrupts it."""
+        while not self.over():
+            try:
+                self.abandon()
+                self.wait(0.05)
+            except BaseException:  # noqa: BLE001 - leaving early is the one thing this may not do
+                continue
+
+
+@contextmanager
+def ctrl_c_as_request(pressed: threading.Event):
+    """While a send is under way, Ctrl+C only sets a flag. It cannot raise KeyboardInterrupt in the
+    middle of the code that is waiting for the worker. It remains the operator's own command."""
+    if threading.current_thread() is not threading.main_thread():
+        yield                                     # Python delivers Ctrl+C to the main thread only
+        return
+    previous = signal.signal(signal.SIGINT, lambda number, frame: pressed.set())
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous if previous is not None else signal.default_int_handler)
+
+
 class RequestFunction:
     """The single wrapper around the network call. It records, checks and refuses. It never
     changes what is sent, and it reaches nothing but the calls listed in spec §6.1."""
@@ -1600,7 +1669,7 @@ class RequestFunction:
         self.problems: list[str] = []             # things that could not be saved
         self.verifier: CaptchaVerifier | None = None
         self.identity: dict | None = None         # which attempt this evidence belongs to
-        self.worker_finished = False              # nothing more can happen in this attempt
+        self.life = SendLifecycle()               # says whether this attempt can still act
 
     def arm(self, gate: AdmissionGate, attempt: EventRecord, envelope: ActionEnvelope,
             go2_deadline: Deadline, age_limit_ms: int, session_id: str) -> None:
@@ -1613,7 +1682,13 @@ class RequestFunction:
     def mark(self, name: str) -> None:
         self.marks[name] = self.d.clock.mono()
 
+    @property
+    def worker_finished(self) -> bool:
+        return self.life.over()
+
     def __call__(self, method: str, path: str, body: dict | None, headers: dict) -> HTTPResponse:
+        if self.mode == "live" and self.life.state != "running":
+            raise CallRefused("a call outside the send itself")     # nothing can follow the recorded end
         call = (self.mode, method, path)
         if call == ("live", "GET", "/agents/status") and not self.eligibility_read and not self.entered_at:
             return self._eligibility(method, path, body, headers)
@@ -1731,7 +1806,8 @@ class RequestFunction:
                            **self._failed_call("post", exc))
             raise
         self.post_response_saved = self._try_save(
-            "POST_RESPONSE", network_function_invoked=True, response=response_record(response),
+            "POST_RESPONSE", network_function_invoked=True, title_sent=self.envelope.payload["title"],
+            response=response_record(response),
             timings=self.timings())
         self.post = self._assess_saved_post(response)
         if 300 <= response.status_code < 400:
@@ -1825,56 +1901,83 @@ class MarkingEligibilityGate(EligibilityGate):
 
 # ─────────────────────────────── The send ────────────────────────────────────
 
-def send_with_operator(d: Deps, transport: MoltbookHTTPTransport, envelope: ActionEnvelope,
-                       gate: AdmissionGate, operator: str) -> tuple[TransportResult | None, BaseException | None]:
-    """C4-10a and C4-11 in one worker thread, while the operator can type KILL."""
+def send_with_operator(d: Deps, transport: MoltbookHTTPTransport, envelope: ActionEnvelope, gate: AdmissionGate,
+                       operator: str, life: SendLifecycle | None = None,
+                       ) -> tuple[TransportResult | None, BaseException | None]:
+    """C4-10a and C4-11 in one worker thread, while the operator can type KILL. It returns only after the
+    worker itself has said that it ended, or can no longer begin."""
+    life = life or SendLifecycle()
     done: dict[str, Any] = {}
 
     def worker() -> None:
+        if not life.begin():
+            return
         try:
             transport.check_eligibility()
             done["result"] = transport.send(envelope)
         except BaseException as exc:  # noqa: BLE001 - nothing may reach Python's default printer
             done["error"] = exc
+        finally:
+            life.end()
 
-    listener = d.listener or KillListener()
     thread = threading.Thread(target=worker, name="m7-first-post-send", daemon=False)
-    kill_wanted = killed = keyboard_lost = begun = False
-
-    def say(text: str) -> None:
+    pressed = threading.Event()
+    with ctrl_c_as_request(pressed):
         try:
-            d.say(text)
-        except Exception:  # noqa: BLE001 - a broken screen must not end the wait
-            pass
+            _watch(d, thread, life, gate, operator, pressed, done)
+        finally:
+            life.settle()
+    return done.get("result"), done.get("error")
 
-    # This function does not return while the worker is alive, whatever goes wrong in here. Losing the
-    # keyboard is not a kill: that would be a new automated trigger, which spec §10 does not allow.
+
+def _watch(d: Deps, thread: threading.Thread, life: SendLifecycle, gate: AdmissionGate, operator: str,
+           pressed: threading.Event, done: dict) -> None:
+    """The main thread's side. The handler at the end only sets plain variables and reports nothing, so a
+    second failure cannot happen inside it. Whatever is to be said or done waits for the next pass.
+
+    Losing the keyboard is not a kill: that would be a new automated trigger, which spec §10 does not
+    allow. Ctrl+C stays the operator's own way to kill, and is handled at every point in here."""
+    listener: Any = None
+    messages: list[str] = []
+    killed = keyboard_lost = False
+    stage, begun = "start", False
+    fault: BaseException | None = None
     while True:
         try:
+            if fault is not None:
+                problem, failed_at, fault = fault, stage, None
+                if failed_at == "start":
+                    life.abandon()                # no effect if the worker did begin
+                    if life.state == "abandoned":
+                        done.setdefault("error", problem)
+                if failed_at in ("start", "listen") and life.state != "abandoned" and not keyboard_lost:
+                    keyboard_lost = True
+                    messages.append(f"WARNING: the keyboard cannot be read ({type(problem).__name__}). Press "
+                                    "Ctrl+C to KILL. Waiting for the send to finish.")
+                life.wait(0.01)                   # a repeating failure must not spin
+            stage = "kill"
+            if pressed.is_set() and not killed:
+                messages.append(gate.kill(operator))
+                killed = True
+            stage = "start"
             if not begun:
                 begun = True
                 thread.start()
-            if kill_wanted and not killed:
-                message = gate.kill(operator)
-                killed = True
-                say(message)
-            if not thread.is_alive():
-                break
+                listener = d.listener or KillListener()
+            stage = "say"
+            while messages:                       # taken off first: a broken screen must not repeat it
+                d.say(messages.pop(0))
+            if life.over():
+                return
+            stage = "listen"
             if killed or keyboard_lost:
-                thread.join(0.05)
+                life.wait(0.05)
             elif listener.poll(0.05):
-                kill_wanted = True
-        except KeyboardInterrupt:
-            kill_wanted = True
+                pressed.set()
+        except KeyboardInterrupt:                 # raised by the listener for a typed Ctrl+C
+            pressed.set()
         except BaseException as exc:  # noqa: BLE001
-            if thread.ident is None:              # it never started, so nothing can happen in it
-                done.setdefault("error", exc)
-                break
-            if not keyboard_lost:
-                keyboard_lost = True
-                say(f"WARNING: the keyboard cannot be read ({type(exc).__name__}). Press Ctrl+C to KILL. "
-                    "Waiting for the send to finish.")
-    return done.get("result"), done.get("error")
+            fault = exc
 
 
 def publication_check(result: TransportResult, rf: RequestFunction) -> tuple[str, list[str]]:
@@ -1891,48 +1994,204 @@ def publication_check(result: TransportResult, rf: RequestFunction) -> tuple[str
     return ("uncertain", problems) if problems else ("consistent", [])
 
 
+# Every event a live attempt can write to the evidence file, and what later read-only commands add.
+_LIVE_EVENTS = {"ELIGIBILITY_ERROR", "ELIGIBILITY_RESPONSE", "SESSION_RESULT", *_CROSSED_EVENTS}
+_LATER_EVENTS = {"LOOKUP_RESPONSE", "LOOKUP_ERROR", "LOOKUP_FINDING", "READ_POST_RESPONSE", "READ_POST_ERROR",
+                 "READ_POST_FINDING"}
+# What the platform sent, and error text, are not this script's own statements of fact.
+_NOT_FACTS = {"response", "error", "submitted", "captcha_attempt_records"}
+
+
+def _statements(value: Any) -> list[tuple[str, Any]]:
+    """Every named value in a record, at any depth, that the script itself stated."""
+    found: list[tuple[str, Any]] = []
+    if isinstance(value, dict):
+        for name, inner in value.items():
+            if name not in _NOT_FACTS:
+                found += [(name, inner), *_statements(inner)]
+    elif isinstance(value, list):
+        for inner in value:
+            found += _statements(inner)
+    return found
+
+
 def part_a_gaps(events: list[dict], attempt: list[dict], identity: dict | None) -> list[str]:
-    """What is missing from the SAVED records before Envelope Amendment 2, Part A could be considered."""
-    return _gaps(events, attempt, identity, ("post_admitted", "post_network_function_invoked"),
-                 ("START_SAVE_FAILED", "ADMISSION_REFUSED"),
-                 ("POST_ERROR", "POST_RESPONSE", "ANSWER_WITHHELD", "ANSWER_REPEAT_REFUSED", "ANSWER_ERROR",
-                  "ANSWER_RESPONSE"))
+    """Why the SAVED records do not support Envelope Amendment 2, Part A. Empty means only that they are
+    complete and consistent; the independent demonstration and the operator's disposition remain."""
+    return _checked(_part_a, events, attempt, identity)
 
 
 def part_b_gaps(events: list[dict], attempt: list[dict], identity: dict | None) -> list[str]:
     """The same for Part B: a created post, and no verification answer ever admitted."""
-    gaps = _gaps(events, attempt, identity, ("answer_admitted", "answer_network_function_invoked"),
-                 ("POST_RESPONSE",), ("ANSWER_REPEAT_REFUSED", "ANSWER_ERROR", "ANSWER_RESPONSE"))
-    results = [e for e in events if e.get("type") == "SESSION_RESULT" and e.get("attempt") == identity]
-    if not results or (results[-1].get("assessment") or {}).get("form") != "B":
-        gaps.append("the saved response does not show a created post awaiting verification")
-    if any(e.get("event_type") == "OUTCOME" for e in attempt):
-        gaps.append("the transport returned a result")
+    return _checked(_part_b, events, attempt, identity)
+
+
+def _checked(check: Callable, events: Any, attempt: Any, identity: Any) -> list[str]:
+    try:
+        return check(events, attempt, identity)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        return ["the records do not have the form this script writes"]
+
+
+def _part_a(events: list[dict], attempt: list[dict], identity: dict | None) -> list[str]:
+    gaps, result, mine = _common_gaps(events, attempt, identity, post_happened=False)
+    if result is None:
+        return gaps
+    refusals = [e for e in events if e["type"] in ("START_SAVE_FAILED", "ADMISSION_REFUSED")]
+    if len(refusals) != 1 or refusals[0] not in mine:
+        return [*gaps, "there is not exactly one saved refusal, by this attempt"]
+    refusal, facts = refusals[0], result["facts"]
+    if refusal.get("post_admitted") is not False or refusal.get("network_function_invoked") is not False:
+        gaps.append("the refusal does not say that the post was not admitted and not invoked")
+    started = [e for e in attempt if e["event_type"] == "CONSUMED" and "facts" not in e]
+    if refusal["type"] == "START_SAVE_FAILED":
+        kind, why = "SaveFailed", "the start of the post could not be saved"
+        if not isinstance(refusal.get("reason"), str) or not refusal["reason"]:
+            gaps.append("the refusal gives no reason")
+        if facts.get("start_saved") is not False or started:
+            gaps.append("the records disagree about whether the start of the post was saved")
+    else:
+        kind, reasons = "AdmissionRefused", refusal.get("reasons")
+        if not isinstance(reasons, list) or not reasons or not all(isinstance(x, str) and x for x in reasons):
+            gaps.append("the refusal gives no reason")
+            reasons = []
+        why = "; ".join(reasons)
+        if facts.get("start_saved") is not True or len(started) != 1:
+            gaps.append("the records disagree about whether the start of the post was saved")
+    if facts.get("refusal") != why:
+        gaps.append("the session result gives a different reason for the refusal")
+    if not _error_shows(result, (kind,), "_post"):
+        gaps.append("the saved error does not show that execution ended at that refusal")
+    if result.get("assessment") is not None:
+        gaps.append("the session result assesses a post response, although no post was made")
     return gaps
 
 
-def _gaps(events: list[dict], attempt: list[dict], identity: dict | None, must_be_false: tuple[str, ...],
-          must_exist: tuple[str, ...], must_not_exist: tuple[str, ...]) -> list[str]:
-    gaps = []
-    results = [e for e in events if e.get("type") == "SESSION_RESULT" and e.get("attempt") == identity]
-    if not identity or len(results) != 1:
-        return ["there is not exactly one saved session result for this attempt"]
-    facts = results[0].get("facts") or {}
-    if facts.get("worker_finished") is not True:
-        gaps.append("the record was not made after all work had ended")
-    if facts.get("attempt_boundary_crossed") is not True:
-        gaps.append("the attempt boundary is not recorded as crossed")
-    gaps += [f"{name} is not recorded as false" for name in must_be_false if facts.get(name) is not False]
-    if results[0].get("unsaved") != []:
+def _part_b(events: list[dict], attempt: list[dict], identity: dict | None) -> list[str]:
+    gaps, result, mine = _common_gaps(events, attempt, identity, post_happened=True)
+    if result is None:
+        return gaps
+    facts = result["facts"]
+    started = [e for e in attempt if e["event_type"] == "CONSUMED" and "facts" not in e]
+    if facts.get("start_saved") is not True or len(started) != 1:
+        gaps.append("the records disagree about whether the start of the post was saved")
+
+    # The preserved response itself, judged again. The earlier assessment only has to agree with it.
+    posts = [e for e in events if e["type"] == "POST_RESPONSE"]
+    if len(posts) != 1 or posts[0] not in mine:
+        return [*gaps, "there is not exactly one saved post response, by this attempt"]
+    saved, title = posts[0].get("response"), posts[0].get("title_sent")
+    if posts[0].get("network_function_invoked") is not True:
+        gaps.append("the post response event does not say that the post was invoked")
+    if (not isinstance(saved, dict) or type(saved.get("status_code")) is not int
+            or not isinstance(saved.get("body"), dict) or not isinstance(title, str) or not title):
+        return [*gaps, "the saved post response is missing or incomplete"]
+    judged = assess_post(HTTPResponse(saved["status_code"], saved["body"]), title)
+    if judged["form"] != "B" or judged != result.get("assessment"):
+        gaps.append("the saved response does not itself show a created post awaiting verification")
+
+    withheld = [e for e in events if e["type"] == "ANSWER_WITHHELD"]
+    if withheld:
+        event = withheld[0]
+        if (len(withheld) != 1 or event not in mine or event.get("answer_admitted") is not False
+                or event.get("network_function_invoked") is not False or not event.get("reason")
+                or event["reason"] != facts.get("refusal")):
+            gaps.append("the record of the withheld answer is incomplete or contradictory")
+        if not _error_shows(result, ("VerificationWithheld", "KillSwitchEngaged"), "_answer"):
+            gaps.append("the saved error does not show that execution ended when the answer was withheld")
+    else:
+        if facts.get("refusal") is not None:
+            gaps.append("the session result names a refusal that has no saved event")
+        if not (_error_shows(result, ("ValueError",), "solve_captcha_deterministic")
+                or _error_shows(result, ("ValueError",), "parse_verification_block")):
+            gaps.append("nothing saved shows where execution ended before an answer")
+    return gaps
+
+
+def _error_shows(result: dict, kinds: tuple[str, ...], function: str) -> bool:
+    """The saved control-flow evidence: which error ended the send, and that it came through `function`."""
+    first = (result.get("error") or {}).get("chain", [{}])[0]
+    return (first.get("type") in kinds
+            and any(frame.get("function") == function for frame in first.get("frames", [])))
+
+
+def _common_gaps(events: list[dict], attempt: list[dict], identity: dict | None, *,
+                 post_happened: bool) -> tuple[list[str], dict | None, list[dict]]:
+    if (not isinstance(identity, dict)
+            or not all(isinstance(identity.get(k), str) and identity[k]
+                       for k in ("action_id", "session_id", "approval_trace_id"))):
+        return ["the attempt is not identified"], None, []
+    mine = [e for e in events if e.get("attempt") == identity]
+    results = [e for e in mine if e["type"] == "SESSION_RESULT"]
+    if len(results) != 1:
+        return ["there is not exactly one saved session result for this attempt"], None, mine
+    result, gaps = results[0], []
+    facts = result.get("facts")
+    if not isinstance(facts, dict):
+        return ["the session result states no facts"], None, mine
+
+    # 1. What the session result must say.
+    expected = {"worker_finished": True, "attempt_boundary_crossed": True, "post_admitted": post_happened,
+                "post_network_function_invoked": post_happened, "answer_admitted": False,
+                "answer_network_function_invoked": False}
+    gaps += [f"the session result does not record {name} as {str(value).lower()}"
+             for name, value in expected.items() if facts.get(name) is not value]
+    if result.get("unsaved") != []:
         gaps.append("some evidence could not be saved")
-    if not any(e.get("type") in must_exist and e.get("attempt") == identity for e in events):
-        gaps.append("the event that explains it was not saved")
-    # Across the whole file, not only this attempt.
-    gaps += [f"a {e['type']} event exists" for e in events if e.get("type") in must_not_exist]
-    consumed = [e for e in attempt if e.get("event_type") == "CONSUMED"]
-    if not consumed or any(e.get("attempt") != identity for e in consumed):
+    if result.get("captcha_attempt_records") != []:
+        gaps.append("a verification attempt record exists, or it is not recorded that there is none")
+
+    if [e["type"] for e in mine if e["type"].startswith("ELIGIBILITY")] != ["ELIGIBILITY_RESPONSE"]:
+        gaps.append("the eligibility observation that comes before every post is missing")
+
+    # 2. No event of an unknown kind, none from this attempt after its result, and no other attempt that
+    #    reached the post.
+    for event in events:
+        if event["type"] not in _LIVE_EVENTS | _LATER_EVENTS:
+            gaps.append("the evidence file holds an event that cannot be interpreted")
+        elif event["type"] in _LIVE_EVENTS and event not in mine \
+                and event["type"] not in ("ELIGIBILITY_ERROR", "ELIGIBILITY_RESPONSE", "SESSION_RESULT"):
+            gaps.append(f"a {event['type']} event belongs to no attempt or to another one")
+    if any(e["type"] in _LIVE_EVENTS for e in events[events.index(result) + 1:]):
+        gaps.append("something was recorded after the session result")
+    forbidden = {"ANSWER_REPEAT_REFUSED", "ANSWER_ERROR", "ANSWER_RESPONSE", "POST_ERROR"}
+    forbidden |= ({"START_SAVE_FAILED", "ADMISSION_REFUSED"} if post_happened
+                  else {"POST_RESPONSE", "ANSWER_WITHHELD"})
+    gaps += [f"a {e['type']} event exists" for e in events if e["type"] in forbidden]
+
+    # 3. No statement anywhere in either file that contradicts it, at any depth.
+    never = {"answer_admitted", "answer_network_function_invoked", "answer_admitted_earlier"}
+    if not post_happened:
+        never |= {"post_admitted", "post_network_function_invoked", "network_function_invoked"}
+    for event in [*events, *attempt]:
+        for name, value in _statements(event):
+            if name in never and value is not False:
+                gaps.append(f"a record states {name} otherwise")
+            if name == "network_function_invoked" and value is not False and event.get("type") != "POST_RESPONSE":
+                gaps.append("a record states that a network function was invoked")
+
+    # 4. The attempt record tells the same story: this attempt's marker, its crossing, its end, in order.
+    markers = [e for e in attempt if e["event_type"] == "ATTEMPT_IN_PROGRESS"]
+    consumed = [e for e in attempt if e["event_type"] == "CONSUMED"]
+    if any(e["event_type"] not in ("ATTEMPT_IN_PROGRESS", "FROZEN", "RECOVERED_TO_AVAILABLE", "CONSUMED")
+           for e in attempt):
+        gaps.append("the transport returned a result, or the attempt record cannot be interpreted")
+    if (not markers or any(markers[-1].get(k) != identity[k] for k in ("session_id", "approval_trace_id"))
+            or markers[-1].get("transmission_attempt_at") is not None):
+        gaps.append("the attempt record's last marker is not this attempt's")
+    if (not consumed or any(e.get("attempt") != identity for e in consumed)
+            or attempt[-len(consumed):] != consumed or attempt[-len(consumed) - 1] != markers[-1]):
         gaps.append("the attempt record does not show one crossing, by this attempt")
-    return gaps
+    else:
+        if len({e.get("transmission_attempt_at") for e in consumed}) != 1 or not consumed[0].get("transmission_attempt_at"):
+            gaps.append("the attempt record gives more than one time, or none, for the crossing")
+        if consumed[-1].get("facts") != facts or any("facts" in e for e in consumed[:-1]):
+            gaps.append("the attempt record and the session result state different facts")
+        if consumed[-1].get("error") != result.get("error"):
+            gaps.append("the attempt record and the session result show different errors")
+        if any(k in e for e in consumed for k in ("outcome", "publication_status", "verification_status")):
+            gaps.append("the attempt record holds an outcome or a status that the transport did not return")
+    return gaps, result, mine
 
 
 def route(result: TransportResult | None, rf: RequestFunction, consistency: str,
@@ -2240,6 +2499,7 @@ class Session:
     kill: KillRecord
     switch: RecordingKillSwitch
     session_id: str
+    life: SendLifecycle | None = None     # the send, once there is one
 
     def step(self, name: str, text: str) -> None:
         self.d.say(f"[{name}] {text}")
@@ -2287,6 +2547,8 @@ def open_session(d: Deps, args: argparse.Namespace, command: str):
 
 
 def _close_session(s: Session, end: dict) -> None:
+    if s.life is not None:
+        s.life.settle()                  # before any closing record, and before the lock is released
     try:
         if s.switch.save_failed:
             s.d.say("WARNING: the kill switch was engaged and that could not be saved. The next start is blocked.")
@@ -2392,6 +2654,7 @@ def _live(s: Session) -> str:
     key = load_key(d)
     evidence = EventRecord(d.paths.evidence(go2.action_id), {"action_id": go2.action_id}, d.cleaner)
     rf = RequestFunction(d, "live", evidence)
+    s.life = rf.life
     rf.verifier = CaptchaVerifier(s.switch)
     transport = MoltbookHTTPTransport(
         key, kill_switch=s.switch, eligibility_gate=MarkingEligibilityGate(rf), live_config_version=version,
@@ -2526,10 +2789,10 @@ def _mark_and_send(s: Session, transport: MoltbookHTTPTransport, rf: RequestFunc
         assert ELIGIBILITY_AGE_LIMIT_MS is not None
         rf.arm(gate, attempt, envelope, go2_deadline, ELIGIBILITY_AGE_LIMIT_MS, s.session_id)
         s.step("C4-10a", "Reading eligibility, then sending (C4-11). Type KILL and press Enter to stop.")
-        result, error = send_with_operator(d, transport, envelope, gate, go2.operator)
+        result, error = send_with_operator(d, transport, envelope, gate, go2.operator, rf.life)
     except BaseException as exc:  # noqa: BLE001 - whatever happened, it is recorded below
         error = exc
-    rf.worker_finished = True        # send_with_operator() returns only once the worker has ended
+    rf.life.settle()                 # a worker that never began is ruled out; one that did is waited for
     message = record_outcome(d, rf, attempt, result, error)
     try:
         s.step("C4-12", "The outcome is recorded.")
