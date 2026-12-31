@@ -941,6 +941,140 @@ Statement: I accept §16 Amendment 2 as written. I accept the approval-provenanc
 
 ---
 
+# §16 Amendment 3 — Network Admission Conditions (first governed post)
+
+**This is a formal §16 amendment.** It sets the conditions under which the first-post execution script may let a network call go
+ahead.
+
+**Categories amended, per §16's list:** *transport responsibilities* (3.1, 3.2, 3.6); *approval validation* (3.3);
+*execution boundaries* (3.1–3.6). No kill-switch trigger, retry rule, reconciliation authority or Dry Run rule is changed.
+
+**Scope:** the first governed post only, meaning every network call the first-post execution script makes while first-post governance
+applies. Extending any of these rules to later use needs its own amendment.
+
+**Terms.** *Attempt boundary*: the invocation of `self._request_fn(...)` on `send()`'s write path, as checklist §D.5 defines it.
+*Admission*: the script's decision, after the checks below, to make a network call. *Transmission*: data reaching the platform.
+Admission is not evidence of transmission. **The attempt boundary does not move.**
+
+## 3.1 Only listed calls, and no redirects
+
+> The script may make only these calls to the Moltbook API: the claim-status read, one governed post, at most one verification answer
+> for that post, the general feed read, and the restricted read in 3.6. Any other call to the Moltbook API must be refused before
+> network contact.
+>
+> Redirects must not be followed. The credential must not be sent to any address other than the one requested.
+
+A refused redirect is not a platform refusal of the post. It leaves the outcome unresolved.
+
+**This restricts Moltbook API operations only.** It does not prohibit the Git fetches that read authorization records, such as GO-2, from
+the governed repository. Those fetches must not carry the Moltbook credential.
+
+## 3.2 A valid eligibility observation
+
+> A claim-status response counts as an eligibility observation under §16 Amendment 1 only if it is HTTP 200, is a JSON object, does not
+> report failure, and carries a recognized claim status. Any other response is not an observation, and `send()` must not be called.
+
+A recognized status other than `claimed` is still blocked by the existing check inside `send()`. Rejecting an invalid response is not a
+second eligibility decision. It adds no operation between the read and the call to `send()`.
+
+## 3.3 Final check before the post is admitted
+
+> After the start of the post is saved (§16 Amendment 2, 2.2) and immediately before the post's network call, all of these must hold:
+>
+> 1. the kill switch is disengaged;
+> 2. GO-2 has not expired;
+> 3. the approved envelope has not expired;
+> 4. the eligibility observation is no older than the limit the operator accepted.
+>
+> If any does not hold, the network call must not be made.
+
+- GO-2's expiry and the envelope's expiry are independent. Neither extends the other.
+- The operator accepts the limit in item 4 before the qualifying Dry Run. It is part of the configuration version that GO-2
+  authorizes. If no limit has been accepted, no live run is permitted.
+- The age runs from just before the eligibility request to admission. It makes no claim about time after admission.
+- A refusal happens after the attempt boundary, so GO-2 is CONSUMED.
+- **Items 2–4 govern admission only.** They establish that GO-2, the envelope and the observation were within their limits when the call
+  was admitted. They do not establish that any of them still was when data was sent or when the platform received it.
+
+## 3.4 When a verification answer may be sent
+
+> A verification answer may be admitted only if the response to the governed post has been saved, matches the documented form of a
+> created post awaiting verification, and supplied the code being answered; no answer has been sent before; and the kill switch is
+> disengaged.
+>
+> If any does not hold, the answer must be withheld. The script must offer no way to send it later.
+
+Withholding an answer establishes nothing about publication. The outcome is unresolved. No status or verification attempt is invented.
+
+## 3.5 Unknown kill-switch state
+
+> If the saved kill-switch record is missing, unreadable, incomplete or contradictory, or shows a session that never closed, no live
+> session may start until the operator records a clearance.
+
+This is a refusal to start. It is not an activation, and it is not a new automated trigger. §10's list is unchanged, and only the
+operator may clear the switch. Clearing must not alter or discard the earlier evidence.
+
+## 3.6 Restricted read of the governed post
+
+> After the governed post, the operator may start a read of that post, by the identifier in its saved response. The read must use no
+> other identifier, must not retry, and must only record evidence.
+
+This adds one safe read (§8) to what §12 permits, for this purpose only. The read must not reconcile an outcome, change a status,
+discharge a rider, retire a GO-2 or permit a new attempt. A "not found" or failed read is recorded as exactly that.
+
+## 3.7 The kill switch and the admission check
+
+§10 says that activation "Immediately blocks all outbound writes." For the first governed post, this amendment qualifies how that is
+carried out:
+
+> From the moment the kill switch is engaged, no further write may be admitted. This covers the governed post and the verification
+> answer. A write that was admitted before the engagement may still be sent, and the kill switch is not guaranteed to stop it.
+
+**This limitation is acknowledged, not removed.** Checking the switch and sending data are separate steps, so an engagement can fall
+between them. The check is placed immediately before the network call to keep that interval short. The interval is not zero.
+
+In every other respect §10 is unchanged: its triggers, its fail-closed effect on every write not yet admitted, and the operator's sole
+authority to clear the switch.
+
+The script may claim that a kill came before or after admission. It must not claim that a kill after admission stopped transmission, or
+that no transmission occurred, without affirmative evidence.
+
+## 3.8 What this amendment does not do
+
+- It does not change §4's envelope fields or rejection grounds, §8's retry rules, §9's reconciliation authority, §10's triggers or §11's
+  Dry Run isolation.
+- It does not alter §16 Amendments 1 or 2, checklist §D.5, or the FROZEN recovery protocol.
+- It does not change the order of steps in C4 as amended. Its conditions apply inside C4-1, C4-10a and C4-11.
+- It does not change `moltbook/transport.py`, and it does not approve any implementation. The script needs its own operator ruling,
+  independent review and tests.
+- It does not authorize code, a Dry Run, a GO-2 signature or transmission. It restores no consumed authority.
+
+## 3.9 Grounding
+
+- 3.1: §2, §6 (alternative endpoints; credentials) and §12.
+- 3.2: §16 Amendment 1 §1.1; D.5 Amendment 1 §4.
+- 3.3: §4; §10, activation behavior; §16 Amendment 1 §1.2; checklist §D.5 gate steps 2 and 3.
+- 3.4: §6 ("infer success from uncertainty"); §10, activation behavior; Implementation Note E; Determination E items 7–8.
+- 3.5: §10, re-enablement; C4 Runbook Amendment 2 §5.
+- 3.6: §8, safe reads; Envelope Amendment 1 §5.
+- 3.7: §10, activation behavior; checklist §D.5, boundary definition.
+
+---
+
+```
+Status: SIGNED / LOCKED — accepted as written by Kevin Brown, 2026-12-30 21:05 EST.
+
+Reviewed by (operator): Kevin Brown
+Reviewed at: 2026-12-30 21:05 EST
+Disposition (select one):
+  [x] Accepted as written.
+  [ ] Accepted with modification — operator states the modification.
+  [ ] Rejected — operator states the reasoning.
+Statement: I accept §16 Amendment 3 as written. This does not authorize code, a Dry Run, any GO-2 or transmission.
+```
+
+---
+
 # Implementation Note A: Claim-Status Eligibility Gate (2026-07-20, non-binding)
 
 **This is an implementation note, not an amendment. The spec above remains LOCKED as of
