@@ -1,6 +1,6 @@
 # M7 — First-Post Envelope Document, Amendment 1: Discharge, Retirement and Continued Governance
 
-**Status: DRAFT 2 — NOT SIGNED. No governance effect.**
+**Status: SIGNED / LOCKED — accepted as written by Kevin Brown, 2026-12-30 19:19 EST.**
 GO-2 is unsigned and live transmission is unauthorized. This amendment changes neither.
 **Drafted:** 2026-12-30, against `main` at `3ad4348`. Line references are to files at that commit.
 Draft 2 is the one planned revision after independent review.
