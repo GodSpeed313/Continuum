@@ -294,7 +294,9 @@ class World:
         return [e for e in self.events("evidence") if e["type"] == "SESSION_RESULT"][-1]
 
     def every_byte(self):
-        return b"".join(p.read_bytes() for p in self.paths.state.rglob("*") if p.is_file())
+        # Not the lock files: Windows refuses to read one that another process holds.
+        return b"".join(p.read_bytes() for p in sorted(self.paths.state.rglob("*"))
+                        if p.is_file() and p.suffix != ".lock")
 
     def on_save(self, action):
         """Calls action(path, data) before each write. It may raise."""
@@ -1341,9 +1343,13 @@ def test_clearing_needs_a_person_and_a_reason(world):
 # ───────────────────────────── First-time setup ──────────────────────────────
 
 def test_init_safety_is_not_confused_by_its_own_lock_file(world):
-    """T11."""
+    """T11. Unix leaves the lock file behind and Windows removes it, so one is left on purpose."""
+    seen, real = [], fp.Paths.production_records
+    world.monkeypatch.setattr(fp.Paths, "production_records",
+                              lambda self: (seen.append(self.lock.exists()), real(self))[1])
     assert world.run("init-safety", answers={"No live": "no"}) == 1
-    assert world.paths.lock.exists() and not world.paths.kill.exists()
+    assert seen == [True] and not world.paths.kill.exists()
+    world.paths.lock.touch()
     assert world.paths.production_records() == []
     assert world.run("init-safety") == 0
     assert world.kill_events[0]["checks"]["signed_go2_found"] is False
